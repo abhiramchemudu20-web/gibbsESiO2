@@ -1,0 +1,4 @@
+MgO(p)
+FeO(p)
+MgO(l)
+FeO(l)
