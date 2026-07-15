@@ -45,12 +45,12 @@ double mu1(const std::string &name, double T)
 }
 
 vector<double> g_sio2l_params = {
-    2.62623e+10, 4.25195, 101.4054e-06, 137, 0.0559212*0, 0.238776
+    2.62623e+10, 4.25195, 101.4054e-06, 67, 0.0559212*0, 0.238776
     //K0, K'0, a0, C0, C1, anderson
 };
 // bounds, same order as g_sio2l_params: {K0, K'0, a0, C0, C1, anderson}
 vector<double> g_lower_bounds = {1e9,   1.0,  1e-6, -500.0, -10.0, 0.0};
-vector<double> g_upper_bounds = {1e12,  10.0, 1e-3,  500.0,  10.0, 4.0};
+vector<double> g_upper_bounds = {1e12,  10.0, 1.15e-4,  500.0,  10.0, 4.0};
 
 double clamp(double x, double lo, double hi)
 {
@@ -112,17 +112,21 @@ double getHeatCapacity(double T, double P) {
 }
 double findMeltingT(double P_Pa, const string &Si_s, const string &Si_l)
 {
-    double T_lo = 1, T_hi = 15000;
+    double T_lo = 1000, T_hi = 15000;
     double f_lo = mu2(Si_s, T_lo, P_Pa) - mu2(Si_l, T_lo, P_Pa);
     double f_hi = mu2(Si_s, T_hi, P_Pa) - mu2(Si_l, T_hi, P_Pa);
+
+    if (std::isnan(f_lo) || std::isnan(f_hi) || f_lo * f_hi > 0)
+    {
+        // no valid root in [T_lo, T_hi] for these parameters -- signal failure
+        return -1.0; // sentinel: "no melting point found"
+    }
+
     double T_melt = 0.5 * (T_lo + T_hi);
     for (int i = 0; i < 1000; i++)
     {
         double T_mid = 0.5 * (T_lo + T_hi);
         double f_mid = mu2(Si_s, T_mid, P_Pa) - mu2(Si_l, T_mid, P_Pa);
-        if(f_lo * f_hi > 0) {
-            cout << "HELP f_lo * f_hi > 0" << endl;
-        }
         if (abs(f_mid) < 1e-6) {
             T_melt = T_mid;
             break;
@@ -146,6 +150,11 @@ double costFunction(const vector<double> &P_data, const vector<double> &T_data, 
     for (int i = 0; i < T_data.size(); i++)
     {
         double T_model = findMeltingT(P_data[i], Si_s, Si_l);
+        if (T_model < 0)
+        {
+            // unbracketed / invalid parameter combination -- reject hard
+            return 1e12; // large constant penalty, short-circuit the rest
+        }
         psi += ((T_model - T_data[i]) / sigma[i]) * ((T_model - T_data[i]) / sigma[i]);
     }
     return psi;
@@ -323,8 +332,8 @@ int main()
         false,   // K0
         false,   // K'0
         true,   // a0
-        false,  // C0   (frozen)
-        false,  // C1   (frozen, currently pinned at 0 anyway)
+        true,  // C0   (frozen)
+        true,  // C1   (frozen, currently pinned at 0 anyway)
         true    // anderson
     };
 
