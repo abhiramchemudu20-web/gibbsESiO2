@@ -60,7 +60,7 @@ private:
     double GibbsE_SiO2(double, double, double, double, double, double);
     double int_sqrtCpdT(double, double);
     double int_SdT(double, double, double, double, double, double, double, double);
-    double int_alVdP(double, double, double, double, double, double);
+    double int_alVdP(double, double, double, double, double, double, double, double);
     
     double GibbsE_solid(string, double, double);
     double debyeF_func(double, double, double, double, double);
