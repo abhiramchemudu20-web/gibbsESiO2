@@ -229,17 +229,23 @@ int main()
     }
     std::cout << mu2("SiO2(l)", 4100.0, 25e9) << '\n';
     std::cout << mu2("SiO2(t)", 4100.0, 25e9) << '\n';
+    file2 << 36.3 << " " << 4255.14 << " " << 175 << "\n";
+    file2 << 50.7 << " " << 5210 << " " << 200 << "\n";
+    file2 << 76.8 << " " << 5515 << " " << 200 << "\n";
     file.close();
     file2.close();
     double P_GPa = P / 1e9;
     std::string cmd =
-        "gnuplot -p -e \""
-        "set title 'SiO2 Melting Curve';"
-        "set xlabel 'Pressure (GPa)';"
-        "set ylabel 'Melting Temperature (K)';"
-        "set grid;"
-        "plot 'data.txt' using 1:2 with linespoints "
-        "title 'SiO2 melting curve'\"";
+    "gnuplot -p -e \""
+    "set title 'SiO2 Melting Curve';"
+    "set xlabel 'Pressure (GPa)';"
+    "set ylabel 'Melting Temperature (K)';"
+    "set grid;"
+    "plot "
+    "'data.txt' using 1:2 with linespoints "
+    "title 'SiO2 melting curve', "
+    "'data2.txt' using 1:2:3 with yerrorbars "
+    "title 'Experimental data'\"";
 
     system(cmd.c_str());
     return 0;
