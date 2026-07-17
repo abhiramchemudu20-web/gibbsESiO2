@@ -5,7 +5,8 @@
 #include <cmath>
 #include <cstdlib>
 #include <vector>
-
+#include <algorithm>
+#include <limits>
 
 using namespace std;
 
@@ -59,18 +60,6 @@ const vector<double> g_param_scale = {
 // bounds, same order as g_sio2l_params: {K0, K'0, a0, C0, C1, anderson}
 vector<double> g_lower_bounds = {1e9,   1.01,  1e-6, -500.0, -10.0, 0.0};
 vector<double> g_upper_bounds = {1e12,  10.0, 1.15e-4,  500.0,  10.0, 4.0};
-
-double clamp(double x, double lo, double hi)
-{
-    if (x < lo) return lo;
-    if (x > hi) return hi;
-    return x;
-}
-
-void setParam(size_t i, double value)
-{
-    g_sio2l_params[i] = clamp(value, g_lower_bounds[i], g_upper_bounds[i]);
-}
 double mu2(const std::string &name, double T, double P)
 {
     static tensor1d<double> *w = nullptr;
@@ -197,206 +186,509 @@ double costFunction(
 
     return psi;
 }
+// Evaluate Psi at:
+//
+// theta(c) = theta_old + c * direction * parameter_scale
+//
+// Only parameters selected by fit_mask are changed.
+double costAlongDirection(
+    double c,
+    const vector<double>& theta_old,
+    const vector<double>& direction,
+    const vector<bool>& fit_mask,
+    const vector<double>& P_data,
+    const vector<double>& T_data,
+    const vector<double>& sigma)
+{
+    // Start from exactly theta_old every time.
+    g_sio2l_params = theta_old;
+
+    for (size_t i = 0; i < theta_old.size(); ++i)
+    {
+        if (fit_mask[i])
+        {
+            g_sio2l_params[i] =
+                theta_old[i]
+                + c * direction[i] * g_param_scale[i];
+        }
+    }
+
+    const double psi =
+        costFunction(P_data, T_data, sigma);
+
+    if (!std::isfinite(psi))
+        return std::numeric_limits<double>::infinity();
+
+    return psi;
+}
+
+
+// Finite-difference gradient with respect to scaled coordinates.
+//
+// A scaled coordinate change dz changes parameter i by:
+//
+// d(parameter_i) = dz * g_param_scale[i]
 vector<double> costGradient(
     const vector<double>& P_data,
     const vector<double>& T_data,
     const vector<double>& sigma,
     const vector<bool>& fit_mask,
-    double rel_step = 1e-3)
+    double h = 1e-3)
 {
-    const size_t n = g_sio2l_params.size();
-    vector<double> grad(n, 0.0);
+    const vector<double> theta = g_sio2l_params;
+    vector<double> gradient(theta.size(), 0.0);
 
-    for (size_t i = 0; i < n; ++i)
+    // Cost at the unperturbed point, useful for one-sided differences.
+    const double psi0 =
+        costFunction(P_data, T_data, sigma);
+
+    for (size_t i = 0; i < theta.size(); ++i)
     {
         if (!fit_mask[i])
             continue;
 
-        const double orig = g_sio2l_params[i];
-        const double h = rel_step * g_param_scale[i];
+        // Positive perturbation
+        g_sio2l_params = theta;
+        g_sio2l_params[i] =
+            theta[i] + h * g_param_scale[i];
 
-        const double plus = clamp(
-            orig + h,
-            g_lower_bounds[i],
-            g_upper_bounds[i]
-        );
-
-        const double minus = clamp(
-            orig - h,
-            g_lower_bounds[i],
-            g_upper_bounds[i]
-        );
-
-        if (plus == minus)
-        {
-            grad[i] = 0.0;
-            continue;
-        }
-
-        g_sio2l_params[i] = plus;
         const double psi_plus =
             costFunction(P_data, T_data, sigma);
 
-        g_sio2l_params[i] = minus;
+        // Negative perturbation
+        g_sio2l_params = theta;
+        g_sio2l_params[i] =
+            theta[i] - h * g_param_scale[i];
+
         const double psi_minus =
             costFunction(P_data, T_data, sigma);
 
-        g_sio2l_params[i] = orig;
-
-        // Gradient with respect to the scaled coordinate.
-        grad[i] =
-            (psi_plus - psi_minus) /
-            (plus - minus) *
-            g_param_scale[i];
+        // Prefer a central difference.
+        if (std::isfinite(psi_plus) &&
+            std::isfinite(psi_minus))
+        {
+            gradient[i] =
+                (psi_plus - psi_minus) / (2.0 * h);
+        }
+        // Fall back to one-sided differences if necessary.
+        else if (std::isfinite(psi_plus) &&
+                 std::isfinite(psi0))
+        {
+            gradient[i] =
+                (psi_plus - psi0) / h;
+        }
+        else if (std::isfinite(psi_minus) &&
+                 std::isfinite(psi0))
+        {
+            gradient[i] =
+                (psi0 - psi_minus) / h;
+        }
+        else
+        {
+            gradient[i] = 0.0;
+        }
     }
 
-    return grad;
+    // Restore the original parameters.
+    g_sio2l_params = theta;
+
+    return gradient;
 }
-void setTrialParameters(
+
+
+// Search for an interval [lo, hi] containing a minimum along the
+// negative-gradient direction.
+//
+// First find a step that improves Psi. Then repeatedly double the step
+// until Psi begins increasing.
+bool bracketLineMinimum(
     const vector<double>& theta_old,
     const vector<double>& direction,
     const vector<bool>& fit_mask,
-    double step)
+    const vector<double>& P_data,
+    const vector<double>& T_data,
+    const vector<double>& sigma,
+    double psi_at_zero,
+    double& lo,
+    double& hi,
+    double initial_step = 1e-3,
+    int max_shrink = 30,
+    int max_expand = 60)
 {
-    for (size_t i = 0; i < theta_old.size(); ++i)
-    {
-        if (!fit_mask[i])
-            continue;
+    double step = initial_step;
 
-        setParam(
-            i,
-            theta_old[i]
-                + step
-                * direction[i]
-                * g_param_scale[i]
+    double psi_step = costAlongDirection(
+        step,
+        theta_old,
+        direction,
+        fit_mask,
+        P_data,
+        T_data,
+        sigma
+    );
+
+    // The first guess may be too large. Shrink it until it improves.
+    int shrink_count = 0;
+
+    while (!(psi_step < psi_at_zero) &&
+           shrink_count < max_shrink)
+    {
+        step *= 0.5;
+
+        psi_step = costAlongDirection(
+            step,
+            theta_old,
+            direction,
+            fit_mask,
+            P_data,
+            T_data,
+            sigma
+        );
+
+        ++shrink_count;
+    }
+
+    // No downhill step was found.
+    if (!(psi_step < psi_at_zero))
+    {
+        g_sio2l_params = theta_old;
+        return false;
+    }
+
+    double a = 0.0;
+    double b = step;
+    double psi_b = psi_step;
+
+    double c = 2.0 * b;
+    double psi_c = costAlongDirection(
+        c,
+        theta_old,
+        direction,
+        fit_mask,
+        P_data,
+        T_data,
+        sigma
+    );
+
+    for (int i = 0; i < max_expand; ++i)
+    {
+        // We now have a lower interior value:
+        //
+        // Psi(b) < Psi(a)
+        // Psi(b) <= Psi(c)
+        if (!std::isfinite(psi_c) || psi_c >= psi_b)
+        {
+            lo = a;
+            hi = c;
+            g_sio2l_params = theta_old;
+            return true;
+        }
+
+        // Still decreasing, so move farther along the line.
+        a = b;
+        b = c;
+        psi_b = psi_c;
+
+        c *= 2.0;
+
+        psi_c = costAlongDirection(
+            c,
+            theta_old,
+            direction,
+            fit_mask,
+            P_data,
+            T_data,
+            sigma
         );
     }
+
+    // The cost continued decreasing during every expansion.
+    // This suggests no finite minimum was bracketed.
+    g_sio2l_params = theta_old;
+    return false;
 }
-// --- golden section search along direction n from theta_old, minimizing Psi(theta_old + c*n) ---
-double goldenSectionSearch(const vector<double> &theta_old, const vector<double> &n,
-                            const vector<bool> &fit_mask,
-                            const vector<double> &P_data, const vector<double> &T_data,
-                            const vector<double> &sigma,
-                            double lo, double hi, double tol = 1e-8, int max_iter = 200)
+
+
+// Golden-section minimization of:
+//
+// Psi(theta_old + c * direction)
+//
+// over the already-bracketed interval [lo, hi].
+double goldenSectionSearch(
+    const vector<double>& theta_old,
+    const vector<double>& direction,
+    const vector<bool>& fit_mask,
+    const vector<double>& P_data,
+    const vector<double>& T_data,
+    const vector<double>& sigma,
+    double lo,
+    double hi,
+    double tolerance = 1e-7,
+    int max_iterations = 200)
 {
-    auto psiAt = [&](double c) -> double
+    const double golden_ratio =
+        (std::sqrt(5.0) - 1.0) / 2.0;
+
+    double c1 = hi - golden_ratio * (hi - lo);
+    double c2 = lo + golden_ratio * (hi - lo);
+
+    double psi1 = costAlongDirection(
+        c1,
+        theta_old,
+        direction,
+        fit_mask,
+        P_data,
+        T_data,
+        sigma
+    );
+
+    double psi2 = costAlongDirection(
+        c2,
+        theta_old,
+        direction,
+        fit_mask,
+        P_data,
+        T_data,
+        sigma
+    );
+
+    for (int iteration = 0;
+         iteration < max_iterations;
+         ++iteration)
     {
-        setTrialParameters(theta_old, n, fit_mask, c);
-        return costFunction(P_data, T_data, sigma);
-    };
+        const double width = hi - lo;
 
-    const double gr = (sqrt(5.0) - 1.0) / 2.0;
+        if (width <= tolerance *
+                     (1.0 + std::abs(lo) + std::abs(hi)))
+        {
+            break;
+        }
 
-    double c1 = hi - gr * (hi - lo);
-    double c2 = lo + gr * (hi - lo);
-    double f1 = psiAt(c1);
-    double f2 = psiAt(c2);
-
-    for (int i = 0; i < max_iter && (hi - lo) > tol; ++i)
-    {
-        if (f1 < f2)
+        // Use <= so equal-cost flat regions favor the smaller step.
+        if (psi1 <= psi2)
         {
             hi = c2;
-            c2 = c1; f2 = f1;
-            c1 = hi - gr * (hi - lo);
-            f1 = psiAt(c1);
+
+            c2 = c1;
+            psi2 = psi1;
+
+            c1 = hi - golden_ratio * (hi - lo);
+
+            psi1 = costAlongDirection(
+                c1,
+                theta_old,
+                direction,
+                fit_mask,
+                P_data,
+                T_data,
+                sigma
+            );
         }
         else
         {
             lo = c1;
-            c1 = c2; f1 = f2;
-            c2 = lo + gr * (hi - lo);
-            f2 = psiAt(c2);
+
+            c1 = c2;
+            psi1 = psi2;
+
+            c2 = lo + golden_ratio * (hi - lo);
+
+            psi2 = costAlongDirection(
+                c2,
+                theta_old,
+                direction,
+                fit_mask,
+                P_data,
+                T_data,
+                sigma
+            );
         }
     }
-    return 0.5 * (lo + hi);
+
+    // Return the better of the two final points.
+    if (psi1 <= psi2)
+        return c1;
+
+    return c2;
 }
 
-// finds an upper bracket `hi` such that Psi(theta_old + hi*n) is worse than
-// Psi at some smaller c, guaranteeing the golden section search has a real
-// minimum trapped inside [0, hi] rather than guessing a fixed constant
-double findBracketHi(const vector<double> &theta_old, const vector<double> &n,
-                      const vector<bool> &fit_mask,
-                      const vector<double> &P_data, const vector<double> &T_data,
-                      const vector<double> &sigma,
-                      double psi_at_0, double c_init = 1e-3, int max_expand = 60)
-{
-    auto psiAt = [&](double c) -> double
-    {
-        setTrialParameters(theta_old, n, fit_mask, c);
-        return costFunction(P_data, T_data, sigma);
-    };
 
-    double c = c_init;
-    double psi_prev = psi_at_0;
-    for (int i = 0; i < max_expand; ++i)
+// Steepest-descent optimizer.
+void fitEOSParams(
+    const vector<double>& P_data,
+    const vector<double>& T_data,
+    const vector<double>& sigma,
+    vector<bool> fit_mask = {},
+    int max_iterations = 200,
+    double gradient_tolerance = 1e-8,
+    double cost_tolerance = 1e-10)
+{
+    if (fit_mask.empty())
     {
-        double psi_c = psiAt(c);
-        if (!(psi_c < psi_prev) || std::isnan(psi_c) || std::isinf(psi_c))
-        {
-            // stopped improving (or blew up) -- bracket found
-            return c;
-        }
-        psi_prev = psi_c;
-        c *= 2.0; // grow geometrically
+        fit_mask.assign(
+            g_sio2l_params.size(),
+            true
+        );
     }
-    return c; // fall back to whatever we reached
-}
-// --- batch steepest descent on g_sio2l_params, minimizing costFunction ---
-void fitEOSParams(const vector<double> &P_data, const vector<double> &T_data,
-                   const vector<double> &sigma, vector<bool> fit_mask = {},
-                   int max_iter = 200, double grad_tol = 1e-8)
-{
-    if (fit_mask.empty()) fit_mask.assign(g_sio2l_params.size(), true);
 
-    double psi_prev = costFunction(P_data, T_data, sigma);
-    cout << "iter 0: Psi = " << psi_prev << endl;
+    double psi_current =
+        costFunction(P_data, T_data, sigma);
 
-    for (int iter = 1; iter <= max_iter; ++iter)
+    cout << "iter 0: Psi = "
+         << psi_current << '\n';
+
+    for (int iteration = 1;
+         iteration <= max_iterations;
+         ++iteration)
     {
-        vector<double> grad = costGradient(P_data, T_data, sigma, fit_mask);
+        vector<double> gradient =
+            costGradient(
+                P_data,
+                T_data,
+                sigma,
+                fit_mask
+            );
 
-        double grad_norm = 0.0;
-        for (double g : grad) grad_norm += g * g;
-        grad_norm = sqrt(grad_norm);
+        double gradient_norm_squared = 0.0;
 
-        cout << "  grad = ";
-        for (double g : grad) cout << g << " ";
-        cout << " (|grad| = " << grad_norm << ")\n";
-
-        if (grad_norm < grad_tol)
+        for (size_t i = 0; i < gradient.size(); ++i)
         {
-            cout << "Converged (|grad| = " << grad_norm << ") at iter " << iter << endl;
+            if (fit_mask[i])
+            {
+                gradient_norm_squared +=
+                    gradient[i] * gradient[i];
+            }
+        }
+
+        const double gradient_norm =
+            std::sqrt(gradient_norm_squared);
+
+        cout << "gradient: ";
+
+        for (double value : gradient)
+            cout << value << " ";
+
+        cout << " |gradient| = "
+             << gradient_norm << '\n';
+
+        if (!std::isfinite(gradient_norm))
+        {
+            cout << "Non-finite gradient; stopping.\n";
             break;
         }
 
-        // unit direction: n = -grad / |grad|
-        vector<double> n(grad.size());
-        for (size_t i = 0; i < grad.size(); ++i) n[i] = -grad[i] / grad_norm;
-
-        vector<double> theta_old = g_sio2l_params;
-
-        double hi = findBracketHi(theta_old, n, fit_mask, P_data, T_data, sigma, psi_prev);
-        double c_best = goldenSectionSearch(theta_old, n, fit_mask, P_data, T_data, sigma, 0.0, hi);
-
-        setTrialParameters(theta_old, n, fit_mask, c_best);
-        double psi_new = costFunction(P_data, T_data, sigma);
-
-        if (psi_new >= psi_prev)
+        if (gradient_norm < gradient_tolerance)
         {
-            cout << "Line search did not improve cost; stopping at iter " << iter << endl;
+            cout << "Converged by gradient tolerance.\n";
+            break;
+        }
+
+        // Unit steepest-descent direction:
+        //
+        // n = -gradient / |gradient|
+        vector<double> direction(
+            gradient.size(),
+            0.0
+        );
+
+        for (size_t i = 0; i < gradient.size(); ++i)
+        {
+            if (fit_mask[i])
+            {
+                direction[i] =
+                    -gradient[i] / gradient_norm;
+            }
+        }
+
+        const vector<double> theta_old =
+            g_sio2l_params;
+
+        double bracket_lo = 0.0;
+        double bracket_hi = 0.0;
+
+        const bool bracket_found =
+            bracketLineMinimum(
+                theta_old,
+                direction,
+                fit_mask,
+                P_data,
+                T_data,
+                sigma,
+                psi_current,
+                bracket_lo,
+                bracket_hi
+            );
+
+        if (!bracket_found)
+        {
             g_sio2l_params = theta_old;
+
+            cout << "Could not bracket a finite line minimum.\n"
+                 << "The step may be too small, the gradient may be "
+                 << "numerically noisy, or Psi may decrease without "
+                 << "reaching a finite minimum.\n";
+
             break;
         }
 
-        cout << "iter " << iter << ": Psi = " << psi_new
-             << ", |grad| = " << grad_norm << ", c = " << c_best << ", hi = " << hi << endl;
-        psi_prev = psi_new;
+        const double best_step =
+            goldenSectionSearch(
+                theta_old,
+                direction,
+                fit_mask,
+                P_data,
+                T_data,
+                sigma,
+                bracket_lo,
+                bracket_hi
+            );
+
+        const double psi_new =
+            costAlongDirection(
+                best_step,
+                theta_old,
+                direction,
+                fit_mask,
+                P_data,
+                T_data,
+                sigma
+            );
+
+        if (!std::isfinite(psi_new) ||
+            psi_new >= psi_current)
+        {
+            g_sio2l_params = theta_old;
+
+            cout << "Line search did not improve Psi; stopping.\n";
+            break;
+        }
+
+        const double relative_improvement =
+            (psi_current - psi_new) /
+            std::max(1.0, std::abs(psi_current));
+
+        psi_current = psi_new;
+
+        cout << "iter " << iteration
+             << ": Psi = " << psi_current
+             << ", step = " << best_step
+             << ", bracket = ["
+             << bracket_lo << ", "
+             << bracket_hi << "]\n";
+
+        if (relative_improvement < cost_tolerance)
+        {
+            cout << "Converged by cost tolerance.\n";
+            break;
+        }
     }
 
-    cout << "Final params (K0, K'0, a0, C0, C1, anderson):\n";
-    for (double p : g_sio2l_params) cout << p << " ";
-    cout << endl;
+    cout << "Final parameters:\n";
+
+    for (double parameter : g_sio2l_params)
+        cout << parameter << " ";
+
+    cout << '\n';
 }
 int main()
 {
@@ -440,21 +732,22 @@ int main()
     //                scanning irrelevant territory)
     // ------------------------------------------------------------------
     cout << "alpha0 scan:\n";
-    double orig_alpha0 = g_sio2l_params[2];
+
+    double original_alpha0 = g_sio2l_params[2];
 
     for (double alpha0 = 5e-6;
-        alpha0 <= g_upper_bounds[2];
+        alpha0 <= 1.15e-4;
         alpha0 += 5e-6)
     {
-        setParam(2, alpha0);
+        g_sio2l_params[2] = alpha0;
 
-        cout << "alpha0 = " << g_sio2l_params[2]
+        cout << "alpha0 = " << alpha0
             << ", Psi = "
             << costFunction(P_data, T_data, sigma)
             << '\n';
     }
 
-    setParam(2, orig_alpha0);
+    g_sio2l_params[2] = original_alpha0;
 
     cout << '\n';
     fitEOSParams(P_data, T_data, sigma, fit_mask, /*max_iter=*/200, /*grad_tol=*/1e-8);
