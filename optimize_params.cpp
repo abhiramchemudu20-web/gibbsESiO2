@@ -45,11 +45,19 @@ double mu1(const std::string &name, double T)
 }
 
 vector<double> g_sio2l_params = {
-    2.62623e+10, 4.25195, 101.4054e-06, 67, 0.0559212*0, 0.238776
+    2.62623e+10, 4.25195, 1.54054e-5, 167, 0.0559212*0, 0.238776
     //K0, K'0, a0, C0, C1, anderson
 };
+const vector<double> g_param_scale = {
+    1e10,  // K0
+    1.0,   // K0'
+    1e-5,  // alpha0
+    100.0, // C0
+    0.1,   // C1
+    0.1    // d0
+};
 // bounds, same order as g_sio2l_params: {K0, K'0, a0, C0, C1, anderson}
-vector<double> g_lower_bounds = {1e9,   1.0,  1e-6, -500.0, -10.0, 0.0};
+vector<double> g_lower_bounds = {1e9,   1.01,  1e-6, -500.0, -10.0, 0.0};
 vector<double> g_upper_bounds = {1e12,  10.0, 1.15e-4,  500.0,  10.0, 4.0};
 
 double clamp(double x, double lo, double hi)
@@ -143,46 +151,127 @@ double findMeltingT(double P_Pa, const string &Si_s, const string &Si_l)
     }
     return T_melt;
 }
-double costFunction(const vector<double> &P_data, const vector<double> &T_data, const vector<double> &sigma) {
-    const string &Si_s = "SiO2(t)";
-    const string &Si_l = "SiO2(l)";
+double phaseDifference(double T, double P)
+{
+    return mu2("SiO2(t)", T, P)
+         - mu2("SiO2(l)", T, P);
+}
+
+double costFunction(
+    const vector<double>& P_data,
+    const vector<double>& T_data,
+    const vector<double>& sigma)
+{
     double psi = 0.0;
-    for (int i = 0; i < T_data.size(); i++)
+    const double derivative_step = 1.0; // kelvin
+
+    for (size_t i = 0; i < T_data.size(); ++i)
     {
-        double T_model = findMeltingT(P_data[i], Si_s, Si_l);
-        if (T_model < 0)
+        const double T = T_data[i];
+        const double P = P_data[i];
+
+        const double f0 = phaseDifference(T, P);
+        const double fp = phaseDifference(T + derivative_step, P);
+        const double fm = phaseDifference(T - derivative_step, P);
+
+        if (!std::isfinite(f0) ||
+            !std::isfinite(fp) ||
+            !std::isfinite(fm))
         {
-            // unbracketed / invalid parameter combination -- reject hard
-            return 1e12; // large constant penalty, short-circuit the rest
+            return 1e100;
         }
-        psi += ((T_model - T_data[i]) / sigma[i]) * ((T_model - T_data[i]) / sigma[i]);
+
+        const double dfdT =
+            (fp - fm) / (2.0 * derivative_step);
+
+        if (std::abs(dfdT) < 1e-12)
+            return 1e100;
+
+        // Approximate displacement of the model root from measured T.
+        const double temperature_error = -f0 / dfdT;
+        const double normalized_error =
+            temperature_error / sigma[i];
+
+        psi += normalized_error * normalized_error;
     }
+
     return psi;
 }
-vector<double> costGradient(const vector<double> &P_data, const vector<double> &T_data, const vector<double> &sigma, const vector<bool> &fit_mask,double rel_step = 1e-4)
+vector<double> costGradient(
+    const vector<double>& P_data,
+    const vector<double>& T_data,
+    const vector<double>& sigma,
+    const vector<bool>& fit_mask,
+    double rel_step = 1e-3)
 {
-    int n = g_sio2l_params.size();
+    const size_t n = g_sio2l_params.size();
     vector<double> grad(n, 0.0);
 
-    for (int i = 0; i < n; ++i)
+    for (size_t i = 0; i < n; ++i)
     {
-        if (!fit_mask[i]) continue;
+        if (!fit_mask[i])
+            continue;
 
-        double orig = g_sio2l_params[i];
-        double h = rel_step * (abs(orig) > 1e-12 ? abs(orig) : 1.0);
+        const double orig = g_sio2l_params[i];
+        const double h = rel_step * g_param_scale[i];
 
-        setParam(i, orig + h);
-        double psi_plus = costFunction(P_data, T_data, sigma);
+        const double plus = clamp(
+            orig + h,
+            g_lower_bounds[i],
+            g_upper_bounds[i]
+        );
 
-        setParam(i, orig - h);
-        double psi_minus = costFunction(P_data, T_data, sigma);
+        const double minus = clamp(
+            orig - h,
+            g_lower_bounds[i],
+            g_upper_bounds[i]
+        );
 
-        setParam(i, orig);
-        grad[i] = (psi_plus - psi_minus) / (2.0 * h);
+        if (plus == minus)
+        {
+            grad[i] = 0.0;
+            continue;
+        }
+
+        g_sio2l_params[i] = plus;
+        const double psi_plus =
+            costFunction(P_data, T_data, sigma);
+
+        g_sio2l_params[i] = minus;
+        const double psi_minus =
+            costFunction(P_data, T_data, sigma);
+
+        g_sio2l_params[i] = orig;
+
+        // Gradient with respect to the scaled coordinate.
+        grad[i] =
+            (psi_plus - psi_minus) /
+            (plus - minus) *
+            g_param_scale[i];
     }
+
     return grad;
 }
+void setTrialParameters(
+    const vector<double>& theta_old,
+    const vector<double>& direction,
+    const vector<bool>& fit_mask,
+    double step)
+{
+    for (size_t i = 0; i < theta_old.size(); ++i)
+    {
+        if (!fit_mask[i])
+            continue;
 
+        setParam(
+            i,
+            theta_old[i]
+                + step
+                * direction[i]
+                * g_param_scale[i]
+        );
+    }
+}
 // --- golden section search along direction n from theta_old, minimizing Psi(theta_old + c*n) ---
 double goldenSectionSearch(const vector<double> &theta_old, const vector<double> &n,
                             const vector<bool> &fit_mask,
@@ -192,8 +281,7 @@ double goldenSectionSearch(const vector<double> &theta_old, const vector<double>
 {
     auto psiAt = [&](double c) -> double
     {
-        for (size_t i = 0; i < theta_old.size(); ++i)
-            if (fit_mask[i]) setParam(i, theta_old[i] + c * n[i]);
+        setTrialParameters(theta_old, n, fit_mask, c);
         return costFunction(P_data, T_data, sigma);
     };
 
@@ -231,12 +319,11 @@ double findBracketHi(const vector<double> &theta_old, const vector<double> &n,
                       const vector<bool> &fit_mask,
                       const vector<double> &P_data, const vector<double> &T_data,
                       const vector<double> &sigma,
-                      double psi_at_0, double c_init = 1e-6, int max_expand = 60)
+                      double psi_at_0, double c_init = 1e-3, int max_expand = 60)
 {
     auto psiAt = [&](double c) -> double
     {
-        for (size_t i = 0; i < theta_old.size(); ++i)
-            if (fit_mask[i]) g_sio2l_params[i] = theta_old[i] + c * n[i];
+        setTrialParameters(theta_old, n, fit_mask, c);
         return costFunction(P_data, T_data, sigma);
     };
 
@@ -292,8 +379,7 @@ void fitEOSParams(const vector<double> &P_data, const vector<double> &T_data,
         double hi = findBracketHi(theta_old, n, fit_mask, P_data, T_data, sigma, psi_prev);
         double c_best = goldenSectionSearch(theta_old, n, fit_mask, P_data, T_data, sigma, 0.0, hi);
 
-        for (size_t i = 0; i < theta_old.size(); ++i)
-            if (fit_mask[i]) setParam(i, theta_old[i] + c_best * n[i]);
+        setTrialParameters(theta_old, n, fit_mask, c_best);
         double psi_new = costFunction(P_data, T_data, sigma);
 
         if (psi_new >= psi_prev)
@@ -332,8 +418,8 @@ int main()
         false,   // K0
         false,   // K'0
         true,   // a0
-        true,  // C0   (frozen)
-        true,  // C1   (frozen, currently pinned at 0 anyway)
+        false,  // C0   (frozen)
+        false,  // C1   (frozen, currently pinned at 0 anyway)
         true    // anderson
     };
 
