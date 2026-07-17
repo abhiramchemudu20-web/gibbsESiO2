@@ -439,15 +439,24 @@ int main()
     //                step; too large -> golden section search wastes time
     //                scanning irrelevant territory)
     // ------------------------------------------------------------------
-    cout << "a0 scan:\n";
-double orig_a0 = g_sio2l_params[2];
-for (double a0 = 5e-5; a0 <= 3e-4; a0 += 5e-6)
-{
-    g_sio2l_params[2] = a0;
-    double psi = costFunction(P_data, T_data, sigma);
-    cout << "a0 = " << a0 << ", Psi = " << psi << "\n";
-}
-g_sio2l_params[2] = orig_a0;
+    cout << "alpha0 scan:\n";
+    double orig_alpha0 = g_sio2l_params[2];
+
+    for (double alpha0 = 5e-6;
+        alpha0 <= g_upper_bounds[2];
+        alpha0 += 5e-6)
+    {
+        setParam(2, alpha0);
+
+        cout << "alpha0 = " << g_sio2l_params[2]
+            << ", Psi = "
+            << costFunction(P_data, T_data, sigma)
+            << '\n';
+    }
+
+    setParam(2, orig_alpha0);
+
+    cout << '\n';
     fitEOSParams(P_data, T_data, sigma, fit_mask, /*max_iter=*/200, /*grad_tol=*/1e-8);
 
 
