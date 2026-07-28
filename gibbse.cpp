@@ -132,29 +132,39 @@ double Molecule_Gibbs::GibbsE_SiO2(double K0, double K0d, double alpha0,
     
     return Gf;
 }
-double Molecule_Gibbs::int_SdT(double Tm0, double V0, double K0, double K0d, 
-                               double C0,  double C1, double alpha0, double d0){
-    /* integrate S from T0 to T */
-    /* reference entropy at T=T0, P=Patm. T*/
-    //must change this to stishovite at 4000K, 25 GPa
-    double P_anchor = 25e9;
-    double S0 = 234.367;
-    S0 = S0 - int_alVdP(V0, Patm, P_anchor, K0, K0d, alpha0, d0, Tm0);
-    //this is baseline entropy
-    double SdT = (S0 - int_alVdP(V0, P_anchor, P, K0, K0d, alpha0, d0, T)) * (T - Tm0);
-    //now this is the head capacity stuff
-    if (1){
-        //linear
-        SdT += C0*(T*log(T/Tref) - Tm0*log(Tm0/Tref) - (T-Tm0));
-        SdT += 0.5*C1*((T-Tref)*(T-Tref) - (Tm0-Tref)*(Tm0-Tref));
-        /* C0*log(Td) - C0*log(T0) + C1*(Td-T0)
-           reorganzie => 
-           C0*(Tlog(T/T0) - T) + 0.5*C1*(T-T0)^2 */
-        
-    }else{
-        //sqrt
-        SdT += C0*(T*log(T/Tref) - Tm0*log(Tm0/Tref) - (T-Tm0));
-        SdT += C1*int_sqrtCpdT(Tm0, T);
+double Molecule_Gibbs::int_SdT(double Tm0, double V0, double K0, double K0d, double C0, double C1, double alpha0, double d0)
+{
+    const double S0 = 234.367; // S at Tm0 and atmospheric pressure
+    const double deltaT = T - Tm0;
+
+    double pressureCorrection0 = int_alVdP(V0, Patm, P, K0, K0d, alpha0, d0, Tm0);
+    // constant term integration
+    double SdT = S0 * deltaT;
+
+    // Integral of C0 * ln(T / Tm0).
+    SdT += C0 * (T * log(T / Tm0) - T + Tm0);
+
+    // Integral of C1 * (T - Tm0).
+    SdT += 0.5 * C1 * deltaT * deltaT;
+
+    /*
+     * In int_alVdP(), the temperature dependence is:
+     *
+     * exp(alpha0 * (T - Tref))
+     *
+     * Therefore, relative to Tm0:
+     *
+     * correction(T) =
+     * correction(Tm0) * exp(alpha0 * (T - Tm0))
+     */
+    if (std::abs(alpha0) > 1e-14)
+    {
+        SdT -= pressureCorrection0 / alpha0 *
+               (exp(alpha0 * deltaT) - 1.0);
+    }
+    else
+    {
+        SdT -= pressureCorrection0 * deltaT;
     }
 
     return SdT;
@@ -181,7 +191,7 @@ double Molecule_Gibbs::int_alVdP(double V0, double P_start, double P_end,
     /* integrate dS/dP = -dV/dT = -alpha*V from P0 to P */
     //should be integrating from whatever condition S0 is at to actual pressure
     int N = 200; 
-    double dP = (P_end - P_start)/double(N-1);
+    double dP = (P_end - P_start)/double(N);
     
     double dS = 0, Xa, Xb;
     for (int i=0; i<N; i++){
@@ -194,7 +204,7 @@ double Molecule_Gibbs::int_alVdP(double V0, double P_start, double P_end,
             dS += alpha0*V0*(Xa+Xb)*dP/2.0;
         }else{
             Xa = 1./pow(1+K0d*Pa/K0,1/K0d)*exp(alpha0*(T1-Tref))/(1 +K0d*Pa/K0);
-            Xb = 1./pow(1+K0d*Pb/K0,1/K0d)*exp(alpha0*(T1-Tref))/(1 +K0d*Pa/K0);
+            Xb = 1./pow(1+K0d*Pb/K0,1/K0d)*exp(alpha0*(T1-Tref))/(1 +K0d*Pb/K0);
             dS += alpha0*V0*(Xa+Xb)*dP/2.0;
         }
     }
