@@ -21,7 +21,7 @@ double mu1(const std::string &name, double T)
    if (!v)
    {
        v = new tensor1d<double>(0.0, 6);
-       (*v)[0] = 2.62623e+10; // K0
+       (*v)[0] = 1.22623e+10; // K0
        (*v)[1] = 4.25195; // k0p
        (*v)[2] = 1.54054e-05; // a0
        (*v)[3] = 3.32459; // 
@@ -46,7 +46,7 @@ double mu1(const std::string &name, double T)
 }
 
 vector<double> g_sio2l_params = {
-    2.62623e+10, 4.25195, 1.54054e-5, 167, 0.0559212*0, 0.238776
+    1.22623e+10, 4.25195, 1.54054e-5, 167, 0.0559212*0, 0.238776
     //K0, K'0, a0, C0, C1, anderson
 };
 const vector<double> g_param_scale = {
@@ -696,9 +696,9 @@ int main()
     // 1. Your data points: pressure (Pa), measured melting T (K), and
     //    uncertainty sigma (K) for each point. Replace with real data.
     // ------------------------------------------------------------------
-    vector<double> P_data = {36.3e9, 50.7e9, 76.8e9};
-    vector<double> T_data = {4255.14, 5210, 5515};
-    vector<double> sigma  = {175,   200,   200};
+    vector<double> P_data = { 50.7e9, 76.8e9};
+    vector<double> T_data = {5210, 5515};
+    vector<double> sigma  = {200,   200};
 
     // ------------------------------------------------------------------
     // 2. Choose which of the 6 EOS parameters to optimize.
