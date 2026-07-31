@@ -122,10 +122,9 @@ double Molecule_Gibbs::GibbsE_SiO2(double K0, double K0d, double alpha0,
 
     /* refernce volume */
     double V0 = 24.5e-6;
-
     /* calculate Gibbs free energy using EoS by Stixrudse (2011) */
     //Integrate from P_anchor to P. Look into finding V0, K0 at Tm0, P_anchor so that coordination change is taken into account
-    double VP = V0*K0/(K0d-1)*(pow(1.0+K0d*P/K0, 1.0-1.0/K0d) - pow(1.0+K0d*P_anchor/K0, 1.0-1.0/K0d));    
+    double VP = V0 * exp(alpha0*(Tm0-Tref))*K0/(K0d-1)*(pow(1.0+K0d*P/K0, 1.0-1.0/K0d) - pow(1.0+K0d*P_anchor/K0, 1.0-1.0/K0d));    
     double ST = int_SdT(Tm0, V0, K0, K0d, C0, C1, alpha0, d0);
     
     double Gf = Gqtz + VP - ST;
@@ -147,16 +146,6 @@ double Molecule_Gibbs::int_SdT(double Tm0, double V0, double K0, double K0d, dou
     // Integral of C1 * (T - Tm0).
     SdT += 0.5 * C1 * deltaT * deltaT;
 
-    /*
-     * In int_alVdP(), the temperature dependence is:
-     *
-     * exp(alpha0 * (T - Tref))
-     *
-     * Therefore, relative to Tm0:
-     *
-     * correction(T) =
-     * correction(Tm0) * exp(alpha0 * (T - Tm0))
-     */
     if (std::abs(alpha0) > 1e-14)
     {
         SdT -= pressureCorrection0 / alpha0 *
