@@ -46,7 +46,7 @@ double mu1(const std::string &name, double T)
 }
 
 vector<double> g_sio2l_params = {
-    1.02623e+10, 4.25195, 1.54054e-5, 167, 0.0559212*0, 0.438776
+    0.7e+10, 4.25195, 1.54054e-5, 90, 0.0559212*0, 3.38776
     //K0, K'0, a0, C0, C1, anderson
 };
 const vector<double> g_param_scale = {
@@ -696,7 +696,7 @@ int main()
     // 1. Your data points: pressure (Pa), measured melting T (K), and
     //    uncertainty sigma (K) for each point. Replace with real data.
     // ------------------------------------------------------------------
-    vector<double> P_data = { 50.7e9, 76.8e9, 42000000000, 46000000000, 55000000000, 60000000000, 66000000000, 74000000000, 102000000000, 101000000000, 117000000000, 114000000000};
+    vector<double> P_data = {50.7e9, 76.8e9, 42000000000, 46000000000, 55000000000, 60000000000, 66000000000, 74000000000, 102000000000, 101000000000, 117000000000, 114000000000};
     vector<double> T_data = {5210, 5515, 4400, 4865.5, 4865.5, 4941.5, 5129.5, 4941.5, 5604.5, 5533, 6163, 5957};
     vector<double> sigma  = {200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200};
 
@@ -707,12 +707,12 @@ int main()
     //    false = freeze it at its current value
     // ------------------------------------------------------------------
     vector<bool> fit_mask = {
-        false,   // K0
-        false,   // K'0
+        true,   // K0
+        true,   // K'0
         true,   // a0
-        false,  // C0   (frozen)
+        true,  // C0   (frozen)
         false,  // C1   (frozen, currently pinned at 0 anyway)
-        true    // anderson
+        false    // anderson
     };
 
     cout << "Starting parameters:\n";
@@ -789,6 +789,8 @@ int main()
         "set title 'SiO2 Melting Curve: Fit vs Data';"
         "set xlabel 'Pressure (GPa)';"
         "set ylabel 'Temperature (K)';"
+        "set xrange [0:*];"
+        "set yrange [0:*];"
         "set grid;"
         "plot 'fit_curve.txt' with lines title 'Fitted model', "
         "     'data_points.txt' using 1:2:3 with yerrorbars title 'Data'\"";
