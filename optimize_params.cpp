@@ -712,7 +712,7 @@ int main()
         true,   // a0
         true,  // C0   (frozen)
         false,  // C1   (frozen, currently pinned at 0 anyway)
-        false    // anderson
+        true    // anderson
     };
 
     cout << "Starting parameters:\n";
