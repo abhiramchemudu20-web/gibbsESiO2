@@ -783,7 +783,13 @@ int main()
         data_pts << P_data[i] / 1e9 << " " << T_data[i] << " " << sigma[i] << "\n";
     }
     data_pts.close();
-
+    double molarMass = 0.0600843;  
+    double V0 = 24.5e-6;
+    double K0 = 6.47e9;
+    double K0d = 6.601;
+    double alpha0 = 1.107e-05;
+    double V = V0 * exp(alpha0 * (5000 - Tref)) / pow(1.0 + K0d * 70e9 / K0, 1.0 / K0d);
+    cout << "Density at 5000 K and 70 GPa: " << molarMass/V << endl;
     std::string cmd =
         "gnuplot -p -e \""
         "set title 'SiO2 Melting Curve: Fit vs Data';"
