@@ -1,0 +1,729 @@
+#include "./CGgibbsmin.h"
+#include "./gibbse.h"
+#include <fstream>
+#include <iostream>
+#include <cmath>
+#include <cstdlib>
+#include <vector>
+#include <algorithm>
+#include <limits>
+
+using namespace std;
+
+constexpr double P = 100e9;
+
+double mu1(const std::string &name, double T)
+{
+    static tensor1d<double> *v = nullptr;
+    static tensor1d<double> *w = nullptr;
+    if (!v)
+    {
+        v = new tensor1d<double>(0.0, 6);
+        (*v)[0] = 1.22623e+10; // K0
+        (*v)[1] = 4.25195;     // k0p
+        (*v)[2] = 1.54054e-05; // a0
+        (*v)[3] = 3.32459;     //
+        (*v)[4] = 0.0559212;
+        (*v)[5] = 0.238776;
+
+        w = new tensor1d<double>(0.0, 1);
+        (*w)[0] = 0.9;
+    }
+
+    if (name == "SiO2(l)")
+    {
+        return Molecule_Gibbs("SiO2(l)", T, P, *v).getGibbsE();
+    }
+    else if (name == "MgO(l)")
+    {
+        return Molecule_Gibbs(name, T, P, *w).getGibbsE();
+    }
+    return Molecule_Gibbs(name, T, P).getGibbsE();
+}
+
+vector<double> g_sio2l_params = {
+    0.7e+10, 4.25195, 1.54054e-5, 90, 0.0559212 * 0, 3.38776
+    // K0, K'0, a0, C0, C1, anderson
+};
+const vector<double> g_param_scale = {
+    1e10,  // K0
+    1.0,   // K0'
+    1e-5,  // alpha0
+    100.0, // C0
+    0.1,   // C1
+    0.1    // d0
+};
+// bounds, same order as g_sio2l_params: {K0, K'0, a0, C0, C1, anderson}
+vector<double> g_lower_bounds = {1e9, 1.01, 1e-6, -500.0, -10.0, 0.0};
+vector<double> g_upper_bounds = {1e12, 10.0, 1.15e-4, 500.0, 10.0, 4.0};
+double mu2(const std::string &name, double T, double P)
+{
+    static tensor1d<double> *w = nullptr;
+    if (!w)
+    {
+        w = new tensor1d<double>(0.0, 1);
+        (*w)[0] = 0.9;
+    }
+
+    if (name == "SiO2(l)")
+    {
+        tensor1d<double> v(0.0, 6);
+        for (int i = 0; i < 6; ++i)
+        {
+            v[i] = g_sio2l_params[i];
+        }
+        return Molecule_Gibbs("SiO2(l)", T, P, v).getGibbsE();
+    }
+    else if (name == "MgO(l)")
+    {
+        return Molecule_Gibbs(name, T, P, *w).getGibbsE();
+    }
+    return Molecule_Gibbs(name, T, P).getGibbsE();
+}
+
+double liquidus_function(double T, double xMg, const string &Mg_s, const string &Si_s, const string &Mg_l, const string &Si_l)
+{
+    double xSi = 1.0 - xMg;
+
+    double mMg_s = mu1(Mg_s, T);
+    double mSi_s = mu1(Si_s, T);
+    double mMg_l = mu1(Mg_l, T);
+    double mSi_l = mu1(Si_l, T);
+    double l_val = xMg * exp(mMg_l - mMg_s) + xSi * exp(mSi_l - mSi_s);
+    return l_val - 1.0;
+}
+
+struct PhaseData
+{
+    double T, mMg_s, mSi_s, mMg_l, mSi_l;
+};
+
+double getHeatCapacity(double T, double P)
+{
+    double dT = -0.5;
+    double G0 = mu2("SiO2(l)", T, P) * R * T;
+    double G1 = mu2("SiO2(l)", T + dT, P) * R * (T + dT);
+    double G2 = mu2("SiO2(l)", T + dT * 2, P) * R * (T + dT * 2);
+    double Cp = -T * (G2 - 2 * G1 + G0) / ((dT)*dT);
+    return Cp;
+}
+double findMeltingT(double P_Pa, const string &Si_s, const string &Si_l)
+{
+    double T_lo = 1000, T_hi = 15000;
+    double f_lo = mu2(Si_s, T_lo, P_Pa) - mu2(Si_l, T_lo, P_Pa);
+    double f_hi = mu2(Si_s, T_hi, P_Pa) - mu2(Si_l, T_hi, P_Pa);
+
+    if (std::isnan(f_lo) || std::isnan(f_hi) || f_lo * f_hi > 0)
+    {
+        // no valid root in [T_lo, T_hi] for these parameters -- signal failure
+        return -1.0; // sentinel: "no melting point found"
+    }
+
+    double T_melt = 0.5 * (T_lo + T_hi);
+    for (int i = 0; i < 1000; i++)
+    {
+        double T_mid = 0.5 * (T_lo + T_hi);
+        double f_mid = mu2(Si_s, T_mid, P_Pa) - mu2(Si_l, T_mid, P_Pa);
+        if (abs(f_mid) < 1e-6)
+        {
+            T_melt = T_mid;
+            break;
+        }
+        if (f_lo * f_mid < 0)
+        {
+            T_hi = T_mid;
+            f_hi = f_mid;
+        }
+        else
+        {
+            T_lo = T_mid;
+            f_lo = f_mid;
+        }
+        T_melt = 0.5 * (T_lo + T_hi);
+    }
+    return T_melt;
+}
+double phaseDifference(double T, double P)
+{
+    return mu2("SiO2(t)", T, P) - mu2("SiO2(l)", T, P);
+}
+
+double costFunction(
+    const vector<double> &P_data,
+    const vector<double> &T_data,
+    const vector<double> &sigma)
+{
+    double psi = 0.0;
+    const double derivative_step = 1.0; // kelvin
+
+    for (size_t i = 0; i < T_data.size(); ++i)
+    {
+        const double T = T_data[i];
+        const double P = P_data[i];
+
+        const double f0 = phaseDifference(T, P);
+        const double fp = phaseDifference(T + derivative_step, P);
+        const double fm = phaseDifference(T - derivative_step, P);
+
+        if (!std::isfinite(f0) ||
+            !std::isfinite(fp) ||
+            !std::isfinite(fm))
+        {
+            return 1e100;
+        }
+
+        const double dfdT =
+            (fp - fm) / (2.0 * derivative_step);
+
+        if (std::abs(dfdT) < 1e-12)
+            return 1e100;
+
+        // Approximate displacement of the model root from measured T.
+        const double temperature_error = -f0 / dfdT;
+        const double normalized_error =
+            temperature_error / sigma[i];
+
+        psi += normalized_error * normalized_error;
+    }
+
+    return psi;
+}
+// Evaluate Psi at:
+//
+// theta(c) = theta_old + c * direction * parameter_scale
+//
+// Only parameters selected by fit_mask are changed.
+double costAlongDirection(
+    double c,
+    const vector<double> &theta_old,
+    const vector<double> &direction,
+    const vector<bool> &fit_mask,
+    const vector<double> &P_data,
+    const vector<double> &T_data,
+    const vector<double> &sigma)
+{
+    // Start from exactly theta_old every time.
+    g_sio2l_params = theta_old;
+
+    for (size_t i = 0; i < theta_old.size(); ++i)
+    {
+        if (fit_mask[i])
+        {
+            g_sio2l_params[i] =
+                theta_old[i] + c * direction[i] * g_param_scale[i];
+        }
+    }
+
+    const double psi =
+        costFunction(P_data, T_data, sigma);
+
+    if (!std::isfinite(psi))
+        return std::numeric_limits<double>::infinity();
+
+    return psi;
+}
+
+// Finite-difference gradient with respect to scaled coordinates.
+//
+// A scaled coordinate change dz changes parameter i by:
+//
+// d(parameter_i) = dz * g_param_scale[i]
+vector<double> costGradient(
+    const vector<double> &P_data,
+    const vector<double> &T_data,
+    const vector<double> &sigma,
+    const vector<bool> &fit_mask,
+    double h = 1e-3)
+{
+    const vector<double> theta = g_sio2l_params;
+    vector<double> gradient(theta.size(), 0.0);
+
+    // Cost at the unperturbed point, useful for one-sided differences.
+    const double psi0 =
+        costFunction(P_data, T_data, sigma);
+
+    for (size_t i = 0; i < theta.size(); ++i)
+    {
+        if (!fit_mask[i])
+            continue;
+
+        // Positive perturbation
+        g_sio2l_params = theta;
+        g_sio2l_params[i] =
+            theta[i] + h * g_param_scale[i];
+
+        const double psi_plus =
+            costFunction(P_data, T_data, sigma);
+
+        // Negative perturbation
+        g_sio2l_params = theta;
+        g_sio2l_params[i] =
+            theta[i] - h * g_param_scale[i];
+
+        const double psi_minus =
+            costFunction(P_data, T_data, sigma);
+
+        // Prefer a central difference.
+        if (std::isfinite(psi_plus) &&
+            std::isfinite(psi_minus))
+        {
+            gradient[i] =
+                (psi_plus - psi_minus) / (2.0 * h);
+        }
+        // Fall back to one-sided differences if necessary.
+        else if (std::isfinite(psi_plus) &&
+                 std::isfinite(psi0))
+        {
+            gradient[i] =
+                (psi_plus - psi0) / h;
+        }
+        else if (std::isfinite(psi_minus) &&
+                 std::isfinite(psi0))
+        {
+            gradient[i] =
+                (psi0 - psi_minus) / h;
+        }
+        else
+        {
+            gradient[i] = 0.0;
+        }
+    }
+
+    // Restore the original parameters.
+    g_sio2l_params = theta;
+
+    return gradient;
+}
+
+// Search for an interval [lo, hi] containing a minimum along the
+// negative-gradient direction.
+//
+// First find a step that improves Psi. Then repeatedly double the step
+// until Psi begins increasing.
+bool bracketLineMinimum(
+    const vector<double> &theta_old,
+    const vector<double> &direction,
+    const vector<bool> &fit_mask,
+    const vector<double> &P_data,
+    const vector<double> &T_data,
+    const vector<double> &sigma,
+    double psi_at_zero,
+    double &lo,
+    double &hi,
+    double initial_step = 1e-3,
+    int max_shrink = 30,
+    int max_expand = 60)
+{
+    double step = initial_step;
+
+    double psi_step = costAlongDirection(
+        step,
+        theta_old,
+        direction,
+        fit_mask,
+        P_data,
+        T_data,
+        sigma);
+
+    // The first guess may be too large. Shrink it until it improves.
+    int shrink_count = 0;
+
+    while (!(psi_step < psi_at_zero) &&
+           shrink_count < max_shrink)
+    {
+        step *= 0.5;
+
+        psi_step = costAlongDirection(
+            step,
+            theta_old,
+            direction,
+            fit_mask,
+            P_data,
+            T_data,
+            sigma);
+
+        ++shrink_count;
+    }
+
+    // No downhill step was found.
+    if (!(psi_step < psi_at_zero))
+    {
+        g_sio2l_params = theta_old;
+        return false;
+    }
+
+    double a = 0.0;
+    double b = step;
+    double psi_b = psi_step;
+
+    double c = 2.0 * b;
+    double psi_c = costAlongDirection(
+        c,
+        theta_old,
+        direction,
+        fit_mask,
+        P_data,
+        T_data,
+        sigma);
+
+    for (int i = 0; i < max_expand; ++i)
+    {
+        // We now have a lower interior value:
+        //
+        // Psi(b) < Psi(a)
+        // Psi(b) <= Psi(c)
+        if (!std::isfinite(psi_c) || psi_c >= psi_b)
+        {
+            lo = a;
+            hi = c;
+            g_sio2l_params = theta_old;
+            return true;
+        }
+
+        // Still decreasing, so move farther along the line.
+        a = b;
+        b = c;
+        psi_b = psi_c;
+
+        c *= 2.0;
+
+        psi_c = costAlongDirection(
+            c,
+            theta_old,
+            direction,
+            fit_mask,
+            P_data,
+            T_data,
+            sigma);
+    }
+
+    // The cost continued decreasing during every expansion.
+    // This suggests no finite minimum was bracketed.
+    g_sio2l_params = theta_old;
+    return false;
+}
+
+// Golden-section minimization of:
+//
+// Psi(theta_old + c * direction)
+//
+// over the already-bracketed interval [lo, hi].
+double goldenSectionSearch(
+    const vector<double> &theta_old,
+    const vector<double> &direction,
+    const vector<bool> &fit_mask,
+    const vector<double> &P_data,
+    const vector<double> &T_data,
+    const vector<double> &sigma,
+    double lo,
+    double hi,
+    double tolerance = 1e-7,
+    int max_iterations = 200)
+{
+    const double golden_ratio =
+        (std::sqrt(5.0) - 1.0) / 2.0;
+
+    double c1 = hi - golden_ratio * (hi - lo);
+    double c2 = lo + golden_ratio * (hi - lo);
+
+    double psi1 = costAlongDirection(
+        c1,
+        theta_old,
+        direction,
+        fit_mask,
+        P_data,
+        T_data,
+        sigma);
+
+    double psi2 = costAlongDirection(
+        c2,
+        theta_old,
+        direction,
+        fit_mask,
+        P_data,
+        T_data,
+        sigma);
+
+    for (int iteration = 0;
+         iteration < max_iterations;
+         ++iteration)
+    {
+        const double width = hi - lo;
+
+        if (width <= tolerance *
+                         (1.0 + std::abs(lo) + std::abs(hi)))
+        {
+            break;
+        }
+
+        // Use <= so equal-cost flat regions favor the smaller step.
+        if (psi1 <= psi2)
+        {
+            hi = c2;
+
+            c2 = c1;
+            psi2 = psi1;
+
+            c1 = hi - golden_ratio * (hi - lo);
+
+            psi1 = costAlongDirection(
+                c1,
+                theta_old,
+                direction,
+                fit_mask,
+                P_data,
+                T_data,
+                sigma);
+        }
+        else
+        {
+            lo = c1;
+
+            c1 = c2;
+            psi1 = psi2;
+
+            c2 = lo + golden_ratio * (hi - lo);
+
+            psi2 = costAlongDirection(
+                c2,
+                theta_old,
+                direction,
+                fit_mask,
+                P_data,
+                T_data,
+                sigma);
+        }
+    }
+
+    // Return the better of the two final points.
+    if (psi1 <= psi2)
+        return c1;
+
+    return c2;
+}
+
+// Steepest-descent optimizer.
+void fitEOSParams(
+    const vector<double> &P_data,
+    const vector<double> &T_data,
+    const vector<double> &sigma,
+    vector<bool> fit_mask = {},
+    int max_iterations = 200,
+    double gradient_tolerance = 1e-8,
+    double cost_tolerance = 1e-10)
+{
+    if (fit_mask.empty())
+    {
+        fit_mask.assign(
+            g_sio2l_params.size(),
+            true);
+    }
+
+    double psi_current =
+        costFunction(P_data, T_data, sigma);
+
+    cout << "iter 0: Psi = "
+         << psi_current << '\n';
+
+    for (int iteration = 1;
+         iteration <= max_iterations;
+         ++iteration)
+    {
+        vector<double> gradient =
+            costGradient(
+                P_data,
+                T_data,
+                sigma,
+                fit_mask);
+
+        double gradient_norm_squared = 0.0;
+
+        for (size_t i = 0; i < gradient.size(); ++i)
+        {
+            if (fit_mask[i])
+            {
+                gradient_norm_squared +=
+                    gradient[i] * gradient[i];
+            }
+        }
+
+        const double gradient_norm =
+            std::sqrt(gradient_norm_squared);
+
+        cout << "gradient: ";
+
+        for (double value : gradient)
+            cout << value << " ";
+
+        cout << " |gradient| = "
+             << gradient_norm << '\n';
+
+        if (!std::isfinite(gradient_norm))
+        {
+            cout << "Non-finite gradient; stopping.\n";
+            break;
+        }
+
+        if (gradient_norm < gradient_tolerance)
+        {
+            cout << "Converged by gradient tolerance.\n";
+            break;
+        }
+
+        // Unit steepest-descent direction:
+        //
+        // n = -gradient / |gradient|
+        vector<double> direction(
+            gradient.size(),
+            0.0);
+
+        for (size_t i = 0; i < gradient.size(); ++i)
+        {
+            if (fit_mask[i])
+            {
+                direction[i] =
+                    -gradient[i] / gradient_norm;
+            }
+        }
+
+        const vector<double> theta_old =
+            g_sio2l_params;
+
+        double bracket_lo = 0.0;
+        double bracket_hi = 0.0;
+
+        const bool bracket_found =
+            bracketLineMinimum(
+                theta_old,
+                direction,
+                fit_mask,
+                P_data,
+                T_data,
+                sigma,
+                psi_current,
+                bracket_lo,
+                bracket_hi);
+
+        if (!bracket_found)
+        {
+            g_sio2l_params = theta_old;
+
+            cout << "Could not bracket a finite line minimum.\n"
+                 << "The step may be too small, the gradient may be "
+                 << "numerically noisy, or Psi may decrease without "
+                 << "reaching a finite minimum.\n";
+
+            break;
+        }
+
+        const double best_step =
+            goldenSectionSearch(
+                theta_old,
+                direction,
+                fit_mask,
+                P_data,
+                T_data,
+                sigma,
+                bracket_lo,
+                bracket_hi);
+
+        const double psi_new =
+            costAlongDirection(
+                best_step,
+                theta_old,
+                direction,
+                fit_mask,
+                P_data,
+                T_data,
+                sigma);
+
+        if (!std::isfinite(psi_new) ||
+            psi_new >= psi_current)
+        {
+            g_sio2l_params = theta_old;
+
+            cout << "Line search did not improve Psi; stopping.\n";
+            break;
+        }
+
+        const double relative_improvement =
+            (psi_current - psi_new) /
+            std::max(1.0, std::abs(psi_current));
+
+        psi_current = psi_new;
+
+        cout << "iter " << iteration
+             << ": Psi = " << psi_current
+             << ", step = " << best_step
+             << ", bracket = ["
+             << bracket_lo << ", "
+             << bracket_hi << "]\n";
+
+        if (relative_improvement < cost_tolerance)
+        {
+            cout << "Converged by cost tolerance.\n";
+            break;
+        }
+    }
+
+    cout << "Final parameters:\n";
+
+    for (double parameter : g_sio2l_params)
+        cout << parameter << " ";
+
+    cout << '\n';
+}
+
+double densityCalc(double T, double P)
+{
+    double molarMass = 0.0600843;
+    double V0 = 24.5e-6;
+    double K0 = 6.47e9;
+    double K0d = 6.601;
+    double alpha0 = 1.107e-05;
+    double V = V0 * exp(alpha0 * (T - Tref)) / pow(1.0 + K0d * P / K0, 1.0 / K0d);
+    return molarMass / V / 1000;
+}
+int main()
+{
+    // ------------------------------------------------------------------
+    // 1. Your data points: pressure (Pa), measured melting T (K), and
+    //    uncertainty sigma (K) for each point. Replace with real data.
+    // ------------------------------------------------------------------
+    vector<double> P_data = {50.7e9, 76.8e9, 42000000000, 46000000000, 55000000000, 60000000000, 66000000000, 74000000000, 102000000000, 101000000000, 117000000000, 114000000000};
+    vector<double> T_data = {5210, 5515, 4400, 4865.5, 4865.5, 4941.5, 5129.5, 4941.5, 5604.5, 5533, 6163, 5957};
+    vector<double> sigma = {200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200};
+    ofstream densityFile("density_data.txt");
+
+    for (int i = 1; i < 100; i += 5)
+    {
+        double pressureGPa = i;
+        double density = densityCalc(300, i * 1e9);
+
+        densityFile << pressureGPa << " " << density << "\n";
+    }
+
+    densityFile.close();
+
+    string cmd =
+        "gnuplot -p -e \""
+        "set title 'Density vs Pressure at 300 K';"
+        "set xlabel 'Pressure (GPa)';"
+        "set ylabel 'Density (g/cm^3)';"
+        "set grid;"
+        "plot 'density_data.txt' using 1:2 with linespoints "
+        "title 'Density'\"";
+
+    system(cmd.c_str());
+
+    return 0;
+}
+/*g++ -std=c++11 \
+main.cpp \
+CGgibbsmin.cpp \
+gibbse.cpp \
+element.cpp \
+solution.cpp \
+initcomp.cpp \
+massb_oxide.cpp \
+-o main*/
