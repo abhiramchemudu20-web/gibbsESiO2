@@ -46,16 +46,17 @@ double mu1(const std::string &name, double T)
 }
 
 vector<double> g_sio2l_params = {
-    0.7e+10, 4.25195, 1.54054e-5, 90, 0.0559212*0, 3.38776
+    7e+10, 4.25195, 1.54054e-5, 90, 0.0559212*0, 3.38776
     //K0, K'0, a0, C0, C1, anderson
 };
+vector<string> param_names = {"K0", "K0'", "alpha0", "C0", "C1", "d0"}; 
 const vector<double> g_param_scale = {
     1e10,  // K0
     1.0,   // K0'
     1e-5,  // alpha0
-    100.0, // C0
+    10.0, // C0
     0.1,   // C1
-    0.1    // d0
+    1.0    // d0
 };
 // bounds, same order as g_sio2l_params: {K0, K'0, a0, C0, C1, anderson}
 vector<double> g_lower_bounds = {1e9,   1.01,  1e-6, -500.0, -10.0, 0.0};
@@ -685,9 +686,9 @@ void fitEOSParams(
 
     cout << "Final parameters:\n";
 
-    for (double parameter : g_sio2l_params)
-        cout << parameter << " ";
-
+    for (int i = 0; i < g_sio2l_params.size(); i++) {
+            cout << param_names[i] << ": " << g_sio2l_params[i] << " ";
+    }
     cout << '\n';
 }
 int main()
