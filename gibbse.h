@@ -61,11 +61,12 @@ private:
     double int_sqrtCpdT(double, double);
     double int_SdT(double, double, double, double, double, double, double, double);
     double int_alVdP(double, double, double, double, double, double, double, double);
-    
+    double volume_SiO2(double,double,double,double,double,double,double);
     double GibbsE_solid(string, double, double);
     double debyeF_func(double, double, double, double, double);
     double int_dSdP(double, double, double, double, double, double);
-    
+    double integrate_VdP_SiO2(double, double, double, double, double, double, double, double);
+    double int_VP(double, double, double, double , double , double , double );
     double int_VdP(double, double, double, double, double);
     double internal_division(double, double, double, double, double);
 };
