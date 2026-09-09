@@ -193,8 +193,8 @@ int main()
     string Mg_s = "MgO(p)", Si_s = "SiO2(c)";
     string Mg_l = "MgO(l)", Si_l = "SiO2(l)";
 
-    const double Tmin = 3000.0;
-    const double Tmax = 9000.0;
+    const double Tmin = 1000.0;
+    const double Tmax = 12000.0;
     const double coarse_dT = 25.0;
 
     const double dxMgO = 0.005;
