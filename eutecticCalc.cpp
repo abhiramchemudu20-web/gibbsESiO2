@@ -16,7 +16,7 @@ using namespace std;
 // Everything else in the file (mu1, main's W_MgSi formulas, etc.) still just
 // reads this global, so behavior is unchanged unless you explicitly pass a
 // different pressure into getEutecticComp().
-double P = 100e9;
+double P = 50e9;
 
 double mu1(const std::string &name, double T)
 {
@@ -131,7 +131,7 @@ double periclase_T(double xMgO, double Tmin, double Tmax, double coarse_dT, cons
     double xSiO2 = 1.0 - xMgO;
     auto f = [&](double T)
     {
-        double W_MgSi = -127e3 + 1.31e-6 * P - 3.4 * (T - 1500);
+            double W_MgSi = -104.425e3 + 7.19e-07 * P - 2.8231 * (T - 1500);
         double muMg_s = mu1(Mg_s, T) * R * T;
         double muMg_l = mu1(Mg_l, T) * R * T;
         return muMg_s - muMg_l - ((1 - xMgO) * W_MgSi * xSiO2) - R * T * log(xMgO);
@@ -150,7 +150,7 @@ double bridgmanite_T(double xMgO, double Tmin, double Tmax, double coarse_dT,
     double xSiO2 = 1.0 - xMgO;
     auto f = [&](double T)
     {
-        double W_MgSi = -127e3 + 1.31e-6 * P - 3.4 * (T - 1500);
+            double W_MgSi = -104.425e3 + 7.19e-07 * P - 2.8231 * (T - 1500);
         double muMg_l = mu1(Mg_l, T) * R * T;
         double muSi_l = mu1(Si_l, T) * R * T;
         double muBridg_s = mu1("MgSiO3(p)", T) * R * T;
@@ -245,7 +245,7 @@ int main()
         // --- Periclase (MgO) branch ---
         auto f_periclase = [&](double T)
         {
-            double W_MgSi = -127e3 + 1.31e-6 * P - 3.4 * (T - 1500);
+            double W_MgSi = -104.425e3 + 7.19e-07 * P - 2.8231 * (T - 1500);
             double muMg_s = mu1(Mg_s, T) * R * T;
             double muMg_l = mu1(Mg_l, T) * R * T;
             return muMg_s - muMg_l - ((1 - xMgO) * W_MgSi * xSiO2) - R * T * log(xMgO);
@@ -271,7 +271,7 @@ int main()
         // --- Bridgmanite (MgSiO3) branch ---
         auto f_bridg = [&](double T)
         {
-            double W_MgSi = -127e3 + 1.31e-6 * P - 3.4 * (T - 1500);
+            double W_MgSi = -104.425e3 + 7.19e-07 * P - 2.8231 * (T - 1500);
             double muMg_l = mu1(Mg_l, T) * R * T;
             double muSi_l = mu1(Si_l, T) * R * T;
             double muBridg_s = mu1("MgSiO3(p)", T) * R * T;
