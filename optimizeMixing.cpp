@@ -60,9 +60,9 @@ vector<string> param_names = {"W0", "v0", "s0"};
 // Roughly the order of magnitude of a "reasonable" step in each
 // parameter. Tune these if the optimizer crawls or overshoots.
 const vector<double> g_param_scale = {
-    1e4,  // W0  (J/mol)
-    1e-7, // v0  (m^3/mol -- the pressure coefficient)
-    0.5   // s0  (J/mol/K -- the temperature coefficient)
+    -127e3,  // W0  (J/mol)
+    1.31e-6, // v0  (m^3/mol -- the pressure coefficient)
+    3.4   // s0  (J/mol/K -- the temperature coefficient)
 };
 
 double W_Margules(double T, double P)
@@ -500,7 +500,7 @@ int main()
     double psi_start = costFunction(P_data, T_data, sigma);
     cout << "Initial Psi = " << psi_start << "\n\n";
 
-    fitMargulesParams(P_data, T_data, sigma, fit_mask, /*max_iter=*/200, /*grad_tol=*/1e-8);
+    fitMargulesParams(P_data, T_data, sigma, fit_mask, /*max_iter=*/20, /*grad_tol=*/1e-8);
 
     double psi_final = costFunction(P_data, T_data, sigma);
     cout << "\nFinal Psi = " << psi_final << " (started at " << psi_start << ")\n";
@@ -541,7 +541,7 @@ int main()
         "set title 'MgSiO3 Bridgmanite Melting Curve: Fit vs Data';"
         "set xlabel 'Pressure (GPa)';"
         "set ylabel 'Temperature (K)';"
-        "set xrange [0:*];"
+        "set xrange [0:300];"
         "set yrange [0:*];"
         "set grid;"
         "plot 'bridgmanite_fit_curve.txt' with lines title 'Fitted model', "
