@@ -25,12 +25,12 @@ double mu1p(const std::string &name, double T, double P)
     if (!v)
     {
         v = new tensor1d<double>(0.0, 6);
-        (*v)[0] = 1.04505e11;
-        (*v)[1] = 10.4072;
-        (*v)[2] = 1.17448e-05;
-        (*v)[3] = 90.5895;
+        (*v)[0] = 1.10319e11;
+        (*v)[1] = 4.80571;
+        (*v)[2] = 2.695623e-05;
+        (*v)[3] = 102.596;
         (*v)[4] = 0;
-        (*v)[5] = 3.61421;
+        (*v)[5] = 4.70033;
 
         w = new tensor1d<double>(0.0, 1);
         (*w)[0] = 0.9;
@@ -500,7 +500,7 @@ int main()
     double psi_start = costFunction(P_data, T_data, sigma);
     cout << "Initial Psi = " << psi_start << "\n\n";
 
-    fitMargulesParams(P_data, T_data, sigma, fit_mask, /*max_iter=*/20, /*grad_tol=*/1e-8);
+    fitMargulesParams(P_data, T_data, sigma, fit_mask, /*max_iter=*/200, /*grad_tol=*/1e-8);
 
     double psi_final = costFunction(P_data, T_data, sigma);
     cout << "\nFinal Psi = " << psi_final << " (started at " << psi_start << ")\n";
@@ -541,7 +541,7 @@ int main()
         "set title 'MgSiO3 Bridgmanite Melting Curve: Fit vs Data';"
         "set xlabel 'Pressure (GPa)';"
         "set ylabel 'Temperature (K)';"
-        "set xrange [0:300];"
+        "set xrange [0:*];"
         "set yrange [0:*];"
         "set grid;"
         "plot 'bridgmanite_fit_curve.txt' with lines title 'Fitted model', "
