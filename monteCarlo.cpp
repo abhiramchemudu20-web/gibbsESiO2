@@ -387,8 +387,8 @@ int main(int argc, char* argv[])
     // guesses, centering the whole +/-10% search on the wrong point.
     // Now uses the actual optimized values.
     // ------------------------------------------------------------------
-    vector<double> sio2_best = {1.37213e+11, 4.02806, 2.49546e-05, 99.1808, 0.0, 5.06967};
-    vector<double> marg_best = {-155424.0, 1.46901e-06, 4.41343};
+    vector<double> sio2_best = {1.639e+11,  3.4439, 2.20248e-05, 79.785, 0.0, 5.95672};
+    vector<double> marg_best = {-156314, 1.48176e-06, 3.9348};
 
     // ------------------------------------------------------------------
     // FIX 4 (continued): precompute the trial-invariant species at the
@@ -608,12 +608,15 @@ int main(int argc, char* argv[])
     return 0;
 }
 
-/* g++ -std=c++11 -O3 -fopenmp \
-monte_carlo_eutectic.cpp \
-CGgibbsmin.cpp \
-gibbse.cpp \
-element.cpp \
-solution.cpp \
-initcomp.cpp \
-massb_oxide.cpp \
--o monte_carlo_eutectic */
+/* 
+clang++ -std=c++11 -O3 -Xpreprocessor -fopenmp -lomp \
+-I$(brew --prefix libomp)/include -L$(brew --prefix libomp)/lib \
+monte_carlo_eutectic.cpp CGgibbsmin.cpp gibbse.cpp element.cpp solution.cpp initcomp.cpp massb_oxide.cpp \
+-o monte_carlo_eutectic
+
+./monte_carlo_eutectic n
+
+python3 analyze_mc_sensitivity.py monte_carlo_results.csv
+python3 analyze_partial_regression.py monte_carlo_results.csv --radius 0.20
+python3 plot_monte_carlo.py
+*/
