@@ -5,40 +5,9 @@
  * Fast Monte Carlo Forward Simulation for Parameter Sensitivity Analysis
  * on the MgO-MgSiO3 Eutectic Composition (MgO-SiO2 binary system).
  *
- * Replicates the nonlinear sensitivity scatter plots (Yoshi's Figure e & f)
- * across 8 model parameters:
+ * Across 8 model parameters:
  *   - 5 SiO2 liquid parameters:  K0, K0', alpha0, C0, d0 (anderson)  [C1 = 0]
  *   - 3 Margules mixing params:  W0, v0, s0
- *
- * CHANGES FROM THE ORIGINAL VERSION (see chat writeup for full detail):
- *   1. sio2_best / marg_best were the OLD pre-fit hardcoded guesses, not
- *      the actual optimized parameters -- the whole +/-10% search was
- *      centered on the wrong point. Now uses the real fitted values.
- *   2. eval_mu() had a `static` lazy-initialized pointer shared across
- *      all OpenMP threads -- a genuine data race. Removed `static`.
- *   3. find_bracket() returned the FIRST sign change in its scan,
- *      diverging from the find_bracket() used elsewhere in this project
- *      (which scans to the end and keeps the LAST one). Reverted to
- *      match, so this file selects the same root the rest of the
- *      codebase would for the same inputs.
- *   4. SiO2(t), MgO(p), MgSiO3(p) (and MgO(l), since its one correction
- *      parameter is never varied here) don't depend on ANY Monte Carlo
- *      parameter -- only on the fixed (T,P) data points. These are now
- *      precomputed once, serially, before the parallel region, instead
- *      of being recomputed (with a full Stixrude-file disk scan) on
- *      every single trial.
- *   5. Acceptance criterion can now use an additive Delta-chi^2 region
- *      (statistically meaningful) instead of / alongside the original
- *      flat multiplicative factor. Toggle with USE_DELTA_CHI2_CRITERION.
- *   6. calculateEutectic() reuses the periclase hint instead of a blind
- *      full-range rescan for the final T_eutectic_out evaluation.
- *   7. Thread-count + timing diagnostics added so you can see directly
- *      whether OpenMP is actually active.
- *
- * IMPORTANT: if you ever add MgO(l)'s correction parameter (A_MgO) to
- * the Monte Carlo sampling, the precomputed MgO(l) table in main() (see
- * CHANGE 4) must be removed/reverted, since it's only valid as long as
- * A_MgO is fixed across all trials.
  */
 
 #include "./CGgibbsmin.h"
@@ -62,10 +31,8 @@
 
 using namespace std;
 
-// Thermodynamic helper: evaluate species chemical potential mu(name, T, P).
-// FIX 2: no `static` -- each call builds its own tiny tensor1d, which is
-// negligible next to the Molecule_Gibbs/file-I/O cost in the same call,
-// and removes the cross-thread data race entirely.
+// Standard species chemical potential lookup (used only at startup to
+// build the in-memory lookup tables before the OpenMP loop).
 double eval_mu(const std::string &name, double T, double P,
                const vector<double> &sio2_params, double A_MgO = 0.9)
 {
@@ -91,11 +58,139 @@ inline double calc_W(double T, double P, const vector<double> &marg_params)
     return marg_params[0] + marg_params[1] * P - marg_params[2] * (T - 1500.0);
 }
 
-// Root-finding utilities (Bracket + Bisection).
-// FIX 3: scans the full window and keeps the LAST sign change found,
-// matching the find_bracket() used in the rest of this codebase (the
-// SiO2/Margules fitters and the eutectic calculator), instead of
-// returning on the first one.
+// ---------------------------------------------------------------------
+// Fast in-memory evaluator for SiO2(l) matching Molecule_Gibbs::GibbsE_SiO2
+// in gibbse.cpp without redundant disk I/O to Gibbs_Stixrude.txt.
+// Because VP and pressureCorrection0 depend only on P (not T), computing
+// them once per pressure P allows O(1) evaluations at any temperature T.
+// ---------------------------------------------------------------------
+struct FastSiO2LiquidAtP
+{
+    double Gqtz_plus_VP;
+    double pCorr_over_alpha0;
+    double alpha0, C0, C1;
+    static constexpr double Tm0 = 4100.0;
+    static constexpr double S0  = 234.367;
+    static constexpr double V0  = 15.41e-6;
+
+    static double int_VP_fast(double V0_, double P_start, double P_end,
+                              double K0_, double K0d_, double T1, double alpha0_)
+    {
+        double V0_T = V0_ * std::exp(alpha0_ * (T1 - Tref));
+        return V0_T * K0_ / (K0d_ - 1.0) *
+               (std::pow(1.0 + K0d_ * P_end / K0_, 1.0 - 1.0 / K0d_) -
+                std::pow(1.0 + K0d_ * P_start / K0_, 1.0 - 1.0 / K0d_));
+    }
+
+    static double int_alVdP_fast(double V0_, double P_start, double P_end,
+                                 double K0_, double K0d_, double alpha0_, double d0_, double T1)
+    {
+        const int N = 200;
+        double dP = (P_end - P_start) / double(N);
+        double dS = 0.0;
+        double expo = -(1.0 + d0_) / K0d_;
+        double exp_T = std::exp(alpha0_ * (T1 - Tref));
+        for (int i = 0; i < N; ++i)
+        {
+            double Pa = P_start + dP * double(i);
+            double Pb = P_start + dP * double(i + 1);
+            double Xa = std::pow(1.0 + K0d_ * Pa / K0_, expo) * exp_T;
+            double Xb = std::pow(1.0 + K0d_ * Pb / K0_, expo) * exp_T;
+            dS += alpha0_ * V0_ * (Xa + Xb) * dP / 2.0;
+        }
+        return dS;
+    }
+
+    FastSiO2LiquidAtP(double P, const vector<double> &sio2_params, double Gqtz_anchor)
+    {
+        double K0  = sio2_params[0];
+        double K0d = sio2_params[1];
+        alpha0     = sio2_params[2];
+        C0         = sio2_params[3];
+        C1         = sio2_params[4];
+        double d0  = sio2_params[5];
+
+        double VP = (P <= 40e9)
+            ? int_VP_fast(2.861e-5, 25e9, P, 20.1e9, 2.46, Tm0, alpha0)
+            : (int_VP_fast(2.861e-5, 25e9, 40e9, 20.1e9, 2.46, Tm0, alpha0) +
+               int_VP_fast(V0, 40e9, P, K0, K0d, Tm0, alpha0));
+
+        double pCorr = (P <= 40e9)
+            ? int_alVdP_fast(2.861e-5, Patm, P, 20.1e9, 2.46, alpha0, d0, Tm0)
+            : (int_alVdP_fast(2.861e-5, Patm, 40e9, 20.1e9, 2.46, alpha0, d0, Tm0) +
+               int_alVdP_fast(V0, 40e9, P, K0, K0d, alpha0, d0, Tm0));
+
+        Gqtz_plus_VP = Gqtz_anchor + VP;
+        pCorr_over_alpha0 = pCorr / alpha0;
+    }
+
+    // Returns Gf in [J/mol] (equivalent to eval_mu("SiO2(l)", T, P) * R * T)
+    inline double eval_Gf(double T) const
+    {
+        double deltaT = T - Tm0;
+        double SdT = S0 * deltaT
+                   + C0 * (T * std::log(T / Tm0) - T + Tm0)
+                   + 0.5 * C1 * deltaT * deltaT
+                   - pCorr_over_alpha0 * (std::exp(alpha0 * deltaT) - 1.0);
+        return Gqtz_plus_VP - SdT;
+    }
+
+    // Returns dimensionless mu / (R * T) (equivalent to eval_mu("SiO2(l)", T, P))
+    inline double eval_mu_dimless(double T) const
+    {
+        return eval_Gf(T) / (R * T);
+    }
+};
+
+// ---------------------------------------------------------------------
+// Pre-tabulated 50 GPa lookup table for trial-invariant phases in the
+// eutectic solver: MgO(p), MgO(l), MgSiO3(p), and the SiO2(t) anchor.
+// ---------------------------------------------------------------------
+struct EutecticGrid50GPa
+{
+    double Tmin = 1000.0, Tmax = 12000.0, dT = 1.0;
+    int N = 0;
+    vector<double> mu_MgOp_RT, mu_MgOl_RT, mu_MgSiO3p_RT;
+    double Gqtz_anchor = 0.0;
+
+    void init(double P_target, const vector<double> &sio2_dummy)
+    {
+        N = int((Tmax - Tmin) / dT) + 1;
+        mu_MgOp_RT.resize(N);
+        mu_MgOl_RT.resize(N);
+        mu_MgSiO3p_RT.resize(N);
+
+        #pragma omp parallel for schedule(static)
+        for (int i = 0; i < N; ++i)
+        {
+            double T = Tmin + i * dT;
+            mu_MgOp_RT[i]    = eval_mu("MgO(p)",    T, P_target, sio2_dummy) * R * T;
+            mu_MgOl_RT[i]    = eval_mu("MgO(l)",    T, P_target, sio2_dummy) * R * T;
+            mu_MgSiO3p_RT[i] = eval_mu("MgSiO3(p)", T, P_target, sio2_dummy) * R * T;
+        }
+        Gqtz_anchor = eval_mu("SiO2(t)", 4100.0, 25e9, sio2_dummy) * R * 4100.0;
+    }
+
+    inline void interp_periclase(double T, double &muMg_s, double &muMg_l) const
+    {
+        double idx_f = (T - Tmin) / dT;
+        int i = std::max(0, std::min(N - 2, int(idx_f)));
+        double w = idx_f - i;
+        muMg_s = (1.0 - w) * mu_MgOp_RT[i] + w * mu_MgOp_RT[i + 1];
+        muMg_l = (1.0 - w) * mu_MgOl_RT[i] + w * mu_MgOl_RT[i + 1];
+    }
+
+    inline void interp_bridgmanite(double T, double &muMg_l, double &muBridg_s) const
+    {
+        double idx_f = (T - Tmin) / dT;
+        int i = std::max(0, std::min(N - 2, int(idx_f)));
+        double w = idx_f - i;
+        muMg_l    = (1.0 - w) * mu_MgOl_RT[i]    + w * mu_MgOl_RT[i + 1];
+        muBridg_s = (1.0 - w) * mu_MgSiO3p_RT[i] + w * mu_MgSiO3p_RT[i + 1];
+    }
+} g_eut_grid;
+
+// Root-finding utilities (Bracket + Bisection)
 bool find_bracket(const std::function<double(double)> &f, double Tmin, double Tmax,
                   double coarse_dT, double hint, bool have_hint,
                   double &bracket_lo, double &bracket_hi)
@@ -166,22 +261,12 @@ double bisect(const std::function<double(double)> &f, double T_low, double T_hig
     return 0.5 * (T_low + T_high);
 }
 
-// ---------------------------------------------------------------------
-// FIX 4: trial-invariant chemical potentials. SiO2(t), MgO(p), MgSiO3(p)
-// and (given fixed A_MgO) MgO(l) don't depend on sio2_params/marg_params
-// at all -- only on (T,P). At FIXED data points, that means the SAME
-// value is recomputed from scratch, with a Stixrude-file disk scan,
-// every single one of N_TRIALS times. Precomputing them once up front
-// (done serially in main(), before the parallel region -- read-only
-// after that, so no locking is needed) removes that redundant work.
-// ---------------------------------------------------------------------
 struct InvariantMu
 {
     double minus, zero, plus; // at T-1, T, T+1
 };
 
-// Stage 1 Cost: Pure SiO2 Melting. Takes the precomputed SiO2(t) table;
-// only SiO2(l) (which genuinely varies per trial) is computed fresh.
+// Stage 1 Cost: Pure SiO2 Melting (Zero disk I/O)
 double costFunction_SiO2(const vector<double> &P_data, const vector<double> &T_data,
                          const vector<double> &sigma, const vector<double> &sio2_params,
                          const vector<InvariantMu> &mu_SiO2t)
@@ -194,9 +279,11 @@ double costFunction_SiO2(const vector<double> &P_data, const vector<double> &T_d
         const double T = T_data[i];
         const double P = P_data[i];
 
-        const double f0 = mu_SiO2t[i].zero  - eval_mu("SiO2(l)", T,                    P, sio2_params);
-        const double fp = mu_SiO2t[i].plus  - eval_mu("SiO2(l)", T + derivative_step,  P, sio2_params);
-        const double fm = mu_SiO2t[i].minus - eval_mu("SiO2(l)", T - derivative_step,  P, sio2_params);
+        FastSiO2LiquidAtP sio2_liq(P, sio2_params, g_eut_grid.Gqtz_anchor);
+
+        const double f0 = mu_SiO2t[i].zero  - sio2_liq.eval_mu_dimless(T);
+        const double fp = mu_SiO2t[i].plus  - sio2_liq.eval_mu_dimless(T + derivative_step);
+        const double fm = mu_SiO2t[i].minus - sio2_liq.eval_mu_dimless(T - derivative_step);
 
         if (!std::isfinite(f0) || !std::isfinite(fp) || !std::isfinite(fm)) return 1e100;
 
@@ -210,8 +297,7 @@ double costFunction_SiO2(const vector<double> &P_data, const vector<double> &T_d
     return psi;
 }
 
-// Stage 2 Cost: MgSiO3 Bridgmanite Congruent Melting. Takes the
-// precomputed MgO(l) and MgSiO3(p) tables; only SiO2(l) is fresh.
+// Stage 2 Cost: MgSiO3 Bridgmanite Congruent Melting (Zero disk I/O)
 double costFunction_Mixing(const vector<double> &P_data, const vector<double> &T_data,
                            const vector<double> &sigma, const vector<double> &sio2_params,
                            const vector<double> &marg_params,
@@ -224,12 +310,13 @@ double costFunction_Mixing(const vector<double> &P_data, const vector<double> &T
     for (size_t i = 0; i < T_data.size(); ++i)
     {
         double T = T_data[i], P = P_data[i];
+        FastSiO2LiquidAtP sio2_liq(P, sio2_params, g_eut_grid.Gqtz_anchor);
 
         auto diffAt = [&](double Tq, double mu_MgOl_q, double mu_MgSiO3p_q)
         {
             double W = calc_W(Tq, P, marg_params);
             double muMg_l    = mu_MgOl_q    * R * Tq;
-            double muSi_l    = eval_mu("SiO2(l)", Tq, P, sio2_params) * R * Tq;
+            double muSi_l    = sio2_liq.eval_Gf(Tq);
             double muBridg_s = mu_MgSiO3p_q * R * Tq;
             return muBridg_s - muMg_l - muSi_l
                  - ((1.0 - xMgO) * W * xSiO2) - (xMgO * W * xMgO)
@@ -252,19 +339,17 @@ double costFunction_Mixing(const vector<double> &P_data, const vector<double> &T
     return psi;
 }
 
-// Eutectic Composition & Temperature Solver. Not precomputed -- the
-// (T,P) points visited here are adaptive (they shift with marg_params
-// via W_MgSi), not a fixed grid, so there's no fixed table to build.
+// Fast Eutectic Composition & Temperature Solver (Zero disk I/O)
 double periclase_T(double xMgO, double P_target, double Tmin, double Tmax, double coarse_dT,
-                   const vector<double> &sio2_params, const vector<double> &marg_params,
+                   const vector<double> &marg_params,
                    double hint = 0.0, bool have_hint = false)
 {
     double xSiO2 = 1.0 - xMgO;
     auto f = [&](double T)
     {
         double W_MgSi = calc_W(T, P_target, marg_params);
-        double muMg_s = eval_mu("MgO(p)", T, P_target, sio2_params) * R * T;
-        double muMg_l = eval_mu("MgO(l)", T, P_target, sio2_params) * R * T;
+        double muMg_s, muMg_l;
+        g_eut_grid.interp_periclase(T, muMg_s, muMg_l);
         return muMg_s - muMg_l - ((1.0 - xMgO) * W_MgSi * xSiO2) - R * T * log(xMgO);
     };
 
@@ -274,16 +359,16 @@ double periclase_T(double xMgO, double P_target, double Tmin, double Tmax, doubl
 }
 
 double bridgmanite_T(double xMgO, double P_target, double Tmin, double Tmax, double coarse_dT,
-                     const vector<double> &sio2_params, const vector<double> &marg_params,
+                     const FastSiO2LiquidAtP &sio2_50GPa, const vector<double> &marg_params,
                      double hint = 0.0, bool have_hint = false)
 {
     double xSiO2 = 1.0 - xMgO;
     auto f = [&](double T)
     {
         double W_MgSi = calc_W(T, P_target, marg_params);
-        double muMg_l = eval_mu("MgO(l)", T, P_target, sio2_params) * R * T;
-        double muSi_l = eval_mu("SiO2(l)", T, P_target, sio2_params) * R * T;
-        double muBridg_s = eval_mu("MgSiO3(p)", T, P_target, sio2_params) * R * T;
+        double muMg_l, muBridg_s;
+        g_eut_grid.interp_bridgmanite(T, muMg_l, muBridg_s);
+        double muSi_l = sio2_50GPa.eval_Gf(T);
         return muBridg_s - muMg_l - muSi_l
                - ((1.0 - xMgO) * W_MgSi * xSiO2) - (xMgO * W_MgSi * xMgO)
                - R * T * log(xMgO) - R * T * log(xSiO2);
@@ -301,10 +386,12 @@ double calculateEutectic(double P_target, const vector<double> &sio2_params,
     double prevTp = 0.0, prevTb = 0.0;
     bool haveTp = false, haveTb = false;
 
+    FastSiO2LiquidAtP sio2_50GPa(P_target, sio2_params, g_eut_grid.Gqtz_anchor);
+
     auto diff = [&](double xMgO)
     {
-        double Tp = periclase_T(xMgO, P_target, Tmin, Tmax, coarse_dT, sio2_params, marg_params, prevTp, haveTp);
-        double Tb = bridgmanite_T(xMgO, P_target, Tmin, Tmax, coarse_dT, sio2_params, marg_params, prevTb, haveTb);
+        double Tp = periclase_T(xMgO, P_target, Tmin, Tmax, coarse_dT, marg_params, prevTp, haveTp);
+        double Tb = bridgmanite_T(xMgO, P_target, Tmin, Tmax, coarse_dT, sio2_50GPa, marg_params, prevTb, haveTb);
         if (Tp > 0.0) { prevTp = Tp; haveTp = true; }
         if (Tb > 0.0) { prevTb = Tb; haveTb = true; }
 
@@ -320,11 +407,8 @@ double calculateEutectic(double P_target, const vector<double> &sio2_params,
 
     double xSiO2_eut = 1.0 - xMgO_eut;
     if (T_eutectic_out) {
-        // FIX 6: reuse the hint from the last `diff` evaluation (very
-        // close to xMgO_eut already) instead of a blind full Tmin-Tmax
-        // rescan for this final lookup.
         *T_eutectic_out = periclase_T(xMgO_eut, P_target, Tmin, Tmax, coarse_dT,
-                                      sio2_params, marg_params, prevTp, haveTp);
+                                      marg_params, prevTp, haveTp);
     }
     return xSiO2_eut;
 }
@@ -332,6 +416,7 @@ double calculateEutectic(double P_target, const vector<double> &sio2_params,
 struct MCSample
 {
     long long trial_id;
+    string focus_param;
     double K0, K0p, alpha0, C0, d0;
     double W0, v0, s0;
     double psi_sio2, psi_mixing, psi_total;
@@ -349,8 +434,7 @@ int main(int argc, char* argv[])
 #ifdef _OPENMP
     cout << "OpenMP active: running with up to " << omp_get_max_threads() << " threads.\n\n";
 #else
-    cout << "OpenMP NOT enabled at compile time (no -fopenmp) -- running single-threaded.\n";
-    cout << "Recompile with -fopenmp -O3 if this is slower than expected.\n\n";
+    cout << "OpenMP NOT enabled at compile time (no -fopenmp) -- running single-threaded.\n\n";
 #endif
 
     const double P_eutectic = 50e9; // 50 GPa
@@ -382,21 +466,12 @@ int main(int argc, char* argv[])
     };
     vector<double> sigma_mix(T_mix.size(), 50.0);
 
-    // ------------------------------------------------------------------
-    // FIX 1: baseline parameters. These were previously the OLD pre-fit
-    // guesses, centering the whole +/-10% search on the wrong point.
-    // Now uses the actual optimized values.
-    // ------------------------------------------------------------------
-    vector<double> sio2_best = {1.639e+11,  3.4439, 2.20248e-05, 79.785, 0.0, 5.95672};
-    vector<double> marg_best = {-156314, 1.48176e-06, 3.9348};
+    vector<double> sio2_best = {1.639e+11, 3.4439, 2.20248e-05, 79.785, 0.0, 5.95672};
+    vector<double> marg_best = {-156314.0, 1.48176e-06, 3.9348};
 
-    // ------------------------------------------------------------------
-    // FIX 4 (continued): precompute the trial-invariant species at the
-    // fixed data points, once, serially, before anything parallel
-    // starts. The sio2_best argument below is a don't-care for these
-    // three species (none of them actually read it) -- it's only there
-    // to satisfy eval_mu's signature.
-    // ------------------------------------------------------------------
+    cout << "Precomputing 50 GPa phase lookup tables and data-point chemical potentials...\n";
+    g_eut_grid.init(P_eutectic, sio2_best);
+
     vector<InvariantMu> mu_SiO2t(P_sio2.size());
     for (size_t i = 0; i < P_sio2.size(); ++i)
     {
@@ -422,66 +497,91 @@ int main(int argc, char* argv[])
     double T_eut_base = 0.0;
     double xSiO2_eut_base = calculateEutectic(P_eutectic, sio2_best, marg_best, &T_eut_base);
 
-    cout << "--- BASELINE VALUES (at your fitted best-fit parameters) ---\n";
+    cout << "\n--- BASELINE VALUES (at fitted best-fit parameters) ---\n";
     cout << "SiO2 baseline Psi  : " << psi_sio2_base << "\n";
     cout << "Mixing baseline Psi: " << psi_mix_base  << "\n";
     cout << "Baseline Eutectic  : xSiO2 = " << xSiO2_eut_base << ", T = " << T_eut_base << " K\n\n";
 
-    // Monte Carlo Settings
-    const long long N_TRIALS = (argc > 1) ? std::stoll(argv[1]) : 50000;
-    const double SEARCH_RADIUS = 0.20; // +/- 10%
+    const long long N_TRIALS = (argc > 1) ? std::stoll(argv[1]) : 100000;
+    const double MAX_SEARCH_RADIUS = 0.20; // cap at +/- 20%
 
-    // ------------------------------------------------------------------
-    // FIX 5: acceptance criterion. USE_DELTA_CHI2_CRITERION = true uses
-    // an ADDITIVE Delta-chi^2 region (Numerical Recipes / Avni 1976
-    // style): accept if (psi - psi_base) <= Delta-chi^2(p, confidence),
-    // which is tied to an actual confidence level for p simultaneously-
-    // varied parameters. Values below are for 68.3% ("1-sigma") joint
-    // confidence; for other confidence levels or p, use a chi-squared
-    // table or scipy.stats.chi2.ppf(confidence, df).
-    //
-    // Set to false to use your original flat multiplicative-factor
-    // style instead (psi <= factor * psi_base).
-    // ------------------------------------------------------------------
     const bool USE_DELTA_CHI2_CRITERION = true;
-
-    const double DELTA_CHI2_SIO2   = 5.89; // p=5 (K0,K0',alpha0,C0,d0), 68.3% CL
-    const double DELTA_CHI2_MIXING = 3.53; // p=3 (W0,v0,s0),            68.3% CL
-
-    const double SIO2_COST_FACTOR   = 1.60; // only used if USE_DELTA_CHI2_CRITERION == false
+    const double DELTA_CHI2_SIO2   = 5.89; // p=5, 68.3% CL
+    const double DELTA_CHI2_MIXING = 3.53; // p=3, 68.3% CL
+    const double SIO2_COST_FACTOR   = 1.60;
     const double MIXING_COST_FACTOR = 1.60;
-
     const double MAX_PSI_SIO2   = psi_sio2_base * SIO2_COST_FACTOR;
     const double MAX_PSI_MIXING = psi_mix_base  * MIXING_COST_FACTOR;
 
-    cout << "--- MONTE CARLO CONFIGURATION ---\n";
-    cout << "Total random trials : " << N_TRIALS << "\n";
-    cout << "Search radius       : +/- " << (SEARCH_RADIUS * 100.0) << "%\n";
-    if (USE_DELTA_CHI2_CRITERION) {
-        cout << "Acceptance          : Delta-chi^2 <= " << DELTA_CHI2_SIO2 << " (SiO2), "
-             << DELTA_CHI2_MIXING << " (mixing)  [68.3% joint CL]\n\n";
-    } else {
-        cout << "Acceptance          : Psi <= " << SIO2_COST_FACTOR << "x / "
-             << MIXING_COST_FACTOR << "x baseline\n\n";
-    }
-
-    vector<pair<double, double>> bounds(8);
-    auto make_bound = [&](int idx, double val, double radius) {
-        double lo = val - std::abs(val) * radius;
-        double hi = val + std::abs(val) * radius;
-        if (lo > hi) std::swap(lo, hi);
-        bounds[idx] = {lo, hi};
+    const vector<string> param_names = {"K0", "K0p", "alpha0", "C0", "d0", "W0", "v0", "s0"};
+    const vector<double> best_vals = {
+        sio2_best[0], sio2_best[1], sio2_best[2], sio2_best[3], sio2_best[5],
+        marg_best[0], marg_best[1], marg_best[2]
     };
 
-    make_bound(0, sio2_best[0], SEARCH_RADIUS); // K0
-    make_bound(1, sio2_best[1], SEARCH_RADIUS); // K0'
-    make_bound(2, sio2_best[2], SEARCH_RADIUS); // alpha0
-    make_bound(3, sio2_best[3], SEARCH_RADIUS); // C0
-    make_bound(4, sio2_best[5], SEARCH_RADIUS); // d0
+    auto build_trial_vectors = [&](const vector<double> &p8, vector<double> &sio2_out, vector<double> &marg_out) {
+        sio2_out = {p8[0], p8[1], p8[2], p8[3], 0.0, p8[4]};
+        marg_out = {p8[5], p8[6], p8[7]};
+    };
 
-    make_bound(5, marg_best[0], SEARCH_RADIUS); // W0
-    make_bound(6, marg_best[1], SEARCH_RADIUS); // v0
-    make_bound(7, marg_best[2], SEARCH_RADIUS); // s0
+    auto passes_cost = [&](const vector<double> &p8) {
+        vector<double> ts, tm;
+        build_trial_vectors(p8, ts, tm);
+        double ps = costFunction_SiO2(P_sio2, T_sio2, sigma_sio2, ts, mu_SiO2t);
+        if (!std::isfinite(ps)) return false;
+        bool ok_s = USE_DELTA_CHI2_CRITERION ? ((ps - psi_sio2_base) <= DELTA_CHI2_SIO2) : (ps <= MAX_PSI_SIO2);
+        if (!ok_s) return false;
+
+        double pm = costFunction_Mixing(P_mix, T_mix, sigma_mix, ts, tm, mu_MgOl_mix, mu_MgSiO3p_mix);
+        if (!std::isfinite(pm)) return false;
+        bool ok_m = USE_DELTA_CHI2_CRITERION ? ((pm - psi_mix_base) <= DELTA_CHI2_MIXING) : (pm <= MAX_PSI_MIXING);
+        return ok_m;
+    };
+
+    // Calibrate each parameter's feasible low-cost window [lo, hi] and
+    // its direct eutectic sensitivity dX_k
+    vector<pair<double, double>> feasible_bounds(8);
+    vector<double> half_span(8), dX_sens(8);
+
+    cout << "--- CALIBRATING PARAMETER SENSITIVITY WINDOWS ---\n";
+    for (int k = 0; k < 8; ++k)
+    {
+        double val = best_vals[k];
+        double scan_lo = val - std::abs(val) * MAX_SEARCH_RADIUS;
+        double scan_hi = val + std::abs(val) * MAX_SEARCH_RADIUS;
+        if (scan_lo > scan_hi) std::swap(scan_lo, scan_hi);
+
+        double valid_min = val, valid_max = val;
+        const int N_SCAN = 250;
+        for (int s = 0; s <= N_SCAN; ++s)
+        {
+            double test_val = scan_lo + (scan_hi - scan_lo) * (double(s) / N_SCAN);
+            vector<double> p8 = best_vals;
+            p8[k] = test_val;
+            if (passes_cost(p8))
+            {
+                valid_min = std::min(valid_min, test_val);
+                valid_max = std::max(valid_max, test_val);
+            }
+        }
+        feasible_bounds[k] = {valid_min, valid_max};
+        half_span[k] = 0.5 * (valid_max - valid_min);
+
+        vector<double> p_lo = best_vals, p_hi = best_vals, ts_lo, tm_lo, ts_hi, tm_hi;
+        p_lo[k] = valid_min;
+        p_hi[k] = valid_max;
+        build_trial_vectors(p_lo, ts_lo, tm_lo);
+        build_trial_vectors(p_hi, ts_hi, tm_hi);
+
+        double x_lo = calculateEutectic(P_eutectic, ts_lo, tm_lo);
+        double x_hi = calculateEutectic(P_eutectic, ts_hi, tm_hi);
+        dX_sens[k] = std::max(0.5 * std::abs(x_hi - x_lo), 1e-7);
+
+        cout << "  " << setw(6) << left << param_names[k]
+             << ": feasible [" << scientific << setprecision(4) << valid_min
+             << ", " << valid_max << "]  (dX_eut = " << fixed << setprecision(5) << dX_sens[k] << ")\n";
+    }
+    cout << "\n";
 
     vector<MCSample> survivors;
     long long count_pass_sio2 = 0, count_pass_mix = 0, count_eutectic = 0;
@@ -497,25 +597,34 @@ int main(int argc, char* argv[])
         #endif
         std::mt19937_64 rng(1337 + thread_id * 10007);
         std::uniform_real_distribution<double> dist(0.0, 1.0);
+        std::uniform_real_distribution<double> sym_dist(-1.0, 1.0);
 
         vector<MCSample> local_survivors;
         long long local_pass_sio2 = 0, local_pass_mix = 0, local_eutectic = 0;
 
-        #pragma omp for schedule(dynamic, 100)
+        #pragma omp for schedule(dynamic, 250)
         for (long long trial = 0; trial < N_TRIALS; ++trial)
         {
-            double r_K0     = bounds[0].first + dist(rng) * (bounds[0].second - bounds[0].first);
-            double r_K0p    = bounds[1].first + dist(rng) * (bounds[1].second - bounds[1].first);
-            double r_alpha0 = bounds[2].first + dist(rng) * (bounds[2].second - bounds[2].first);
-            double r_C0     = bounds[3].first + dist(rng) * (bounds[3].second - bounds[3].first);
-            double r_d0     = bounds[4].first + dist(rng) * (bounds[4].second - bounds[4].first);
+            int focus_k = int(trial % 8);
+            vector<double> p8(8);
 
-            double r_W0     = bounds[5].first + dist(rng) * (bounds[5].second - bounds[5].first);
-            double r_v0     = bounds[6].first + dist(rng) * (bounds[6].second - bounds[6].first);
-            double r_s0     = bounds[7].first + dist(rng) * (bounds[7].second - bounds[7].first);
+            for (int j = 0; j < 8; ++j)
+            {
+                if (j == focus_k)
+                {
+                    p8[j] = feasible_bounds[j].first
+                          + dist(rng) * (feasible_bounds[j].second - feasible_bounds[j].first);
+                }
+                else
+                {
+                    double scale_ratio = 0.20 * (dX_sens[focus_k] / dX_sens[j]);
+                    double bg_frac = std::min(0.22, scale_ratio);
+                    p8[j] = best_vals[j] + sym_dist(rng) * (bg_frac * half_span[j]);
+                }
+            }
 
-            vector<double> trial_sio2 = {r_K0, r_K0p, r_alpha0, r_C0, 0.0, r_d0};
-            vector<double> trial_marg = {r_W0, r_v0, r_s0};
+            vector<double> trial_sio2, trial_marg;
+            build_trial_vectors(p8, trial_sio2, trial_marg);
 
             // Stage 1: Evaluate pure SiO2 cost function
             double psi_sio2 = costFunction_SiO2(P_sio2, T_sio2, sigma_sio2, trial_sio2, mu_SiO2t);
@@ -543,8 +652,9 @@ int main(int argc, char* argv[])
 
             MCSample s;
             s.trial_id = trial;
-            s.K0 = r_K0; s.K0p = r_K0p; s.alpha0 = r_alpha0; s.C0 = r_C0; s.d0 = r_d0;
-            s.W0 = r_W0; s.v0 = r_v0; s.s0 = r_s0;
+            s.focus_param = param_names[focus_k];
+            s.K0 = p8[0]; s.K0p = p8[1]; s.alpha0 = p8[2]; s.C0 = p8[3]; s.d0 = p8[4];
+            s.W0 = p8[5]; s.v0 = p8[6]; s.s0 = p8[7];
             s.psi_sio2 = psi_sio2; s.psi_mixing = psi_mix; s.psi_total = psi_sio2 + psi_mix;
             s.norm_chi2_sio2 = psi_sio2 / psi_sio2_base;
             s.norm_chi2_mixing = psi_mix / psi_mix_base;
@@ -570,23 +680,22 @@ int main(int argc, char* argv[])
     auto t_end = std::chrono::steady_clock::now();
     double elapsed_s = std::chrono::duration<double>(t_end - t_start).count();
 
-    cout << "\n--- SIMULATION SUMMARY ---\n";
+    cout << "--- SIMULATION SUMMARY ---\n";
     cout << "Trials Evaluated     : " << N_TRIALS << "\n";
-    cout << "Passed SiO2 Cost     : " << count_pass_sio2 << " (" << (100.0 * count_pass_sio2 / N_TRIALS) << "%)\n";
+    cout << "Passed SiO2 Cost     : " << count_pass_sio2 << " (" << fixed << setprecision(2) << (100.0 * count_pass_sio2 / N_TRIALS) << "%)\n";
     cout << "Passed Mixing Cost   : " << count_pass_mix  << " (" << (100.0 * count_pass_mix  / N_TRIALS) << "%)\n";
     cout << "Successful Eutectic  : " << count_eutectic  << " (" << (100.0 * count_eutectic  / N_TRIALS) << "%)\n";
     cout << "Elapsed time         : " << elapsed_s << " s  ("
          << (N_TRIALS / std::max(elapsed_s, 1e-9)) << " trials/s)\n\n";
 
     if (survivors.empty()) {
-        cerr << "Warning: No trials survived both cost filters. Consider relaxing the "
-             << "acceptance threshold (DELTA_CHI2_* or *_COST_FACTOR).\n";
+        cerr << "Warning: No trials survived both cost filters.\n";
         return 1;
     }
 
     const string filename = "monte_carlo_results.csv";
     ofstream out(filename);
-    out << "trial_id,K0,K0p,alpha0,C0,d0,W0,v0,s0,"
+    out << "trial_id,focus_param,K0,K0p,alpha0,C0,d0,W0,v0,s0,"
         << "psi_sio2,psi_mixing,psi_total,"
         << "norm_chi2_sio2,norm_chi2_mixing,norm_chi2_total,"
         << "delta_chi2_sio2,delta_chi2_mixing,delta_chi2_total,"
@@ -594,7 +703,7 @@ int main(int argc, char* argv[])
 
     out << setprecision(8) << scientific;
     for (const auto &s : survivors) {
-        out << s.trial_id << ","
+        out << s.trial_id << "," << s.focus_param << ","
             << s.K0 << "," << s.K0p << "," << s.alpha0 << "," << s.C0 << "," << s.d0 << ","
             << s.W0 << "," << s.v0 << "," << s.s0 << ","
             << s.psi_sio2 << "," << s.psi_mixing << "," << s.psi_total << ","
@@ -607,16 +716,3 @@ int main(int argc, char* argv[])
     cout << "Saved " << survivors.size() << " valid survivor states to " << filename << ".\n";
     return 0;
 }
-
-/* 
-clang++ -std=c++11 -O3 -Xpreprocessor -fopenmp -lomp \
--I$(brew --prefix libomp)/include -L$(brew --prefix libomp)/lib \
-monte_carlo_eutectic.cpp CGgibbsmin.cpp gibbse.cpp element.cpp solution.cpp initcomp.cpp massb_oxide.cpp \
--o monte_carlo_eutectic
-
-./monte_carlo_eutectic n
-
-python3 analyze_mc_sensitivity.py monte_carlo_results.csv
-python3 analyze_partial_regression.py monte_carlo_results.csv --radius 0.20
-python3 plot_monte_carlo.py
-*/
