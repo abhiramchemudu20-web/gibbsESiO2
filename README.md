@@ -1,10 +1,21 @@
 # gibbsESiO2
 
+Current smallest
+vector<double> sio2_best = {1.277815e+11, 3.595666e+00, 2.975803e-05, 5.207316e+01, 0.0, 3.665367e+00};
+vector<double> marg_best = {-1.476077e+05, 1.527348e-06, 4.223918e+00};
 
-Current smallest parameters:
-        (*v)[0] = 1.359806e+11;       // K0
-        (*v)[1] = 3.590978e+00;           // K'0
-        (*v)[2] =  2.758130e-05;       // a0
-        (*v)[3] = 5.152408e+01; // C0
-        (*v)[4] = 0.0559212 * 0;     // C1
-        (*v)[5] = 4.123181e+00;          //
+--- BEST PARAMETER SET FOUND (LOWEST TOTAL CHI^2) ---
+Trial ID          : 88022
+Lowest Total Chi^2: 28.863612  (Baseline: 31.864308, Delta: -3.000696)
+  -> SiO2 Chi^2   : 20.333345  (Baseline: 23.107847, Delta: -2.774502)
+  -> Mixing Chi^2 : 8.530267  (Baseline: 8.756462, Delta: -0.226194)
+Eutectic Output   : xSiO2 = 0.308368, T = 3745.358276 K
+
+Smallest realistic
+vector<double> sio2_best = {1.639e+11, 3.4439, 2.20248e-05, 79.785, 0.0, 5.95672};
+vector<double> marg_best = {-156314.0, 1.48176e-06, 3.9348};
+
+--- BASELINE VALUES (at your fitted best-fit parameters) ---
+SiO2 baseline Psi  : 196.87
+Mixing baseline Psi: 62.2986
+Baseline Eutectic  : xSiO2 = 0.308187, T = 3669.29 K
