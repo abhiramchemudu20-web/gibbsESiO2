@@ -19,3 +19,10 @@ vector<double> marg_best = {-156314.0, 1.48176e-06, 3.9348};
 SiO2 baseline Psi  : 196.87
 Mixing baseline Psi: 62.2986
 Baseline Eutectic  : xSiO2 = 0.308187, T = 3669.29 K
+
+
+Just optimizer:
+Final parameters:
+K0: 8.46085e+10 K0': 3.84776 alpha0: 4.75484e-05 C0: 83.1454 C1: 0 d0: 3.00749 
+
+Final Psi = 29.746 (started at 249677)
