@@ -1,5 +1,10 @@
 # gibbsESiO2
 
+Gibbs energy model and optimizer for SiO2-Feo-MgO system and beyond.
+
+
+Current parameter yield:
+
 Current smallest
 vector<double> sio2_best = {1.277815e+11, 3.595666e+00, 2.975803e-05, 5.207316e+01, 0.0, 3.665367e+00};
 vector<double> marg_best = {-1.476077e+05, 1.527348e-06, 4.223918e+00};
